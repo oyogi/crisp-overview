@@ -1,0 +1,9 @@
+{
+  "uuid": "crisp-overview@oyogi.github.io",
+  "name": "Crisp Overview",
+  "description": "Keeps window previews in the overview sharp.\n\nGNOME shrinks window previews with a single bilinear sample, or with a coarse mipmap below half size, so text looks blurry or jagged. Crisp Overview draws each preview from a full resolution copy of the window with an exact area-averaging filter on the GPU, and only redraws that copy when the window changes.",
+  "shell-version": [
+    "51"
+  ],
+  "url": "https://github.com/oyogi/crisp-overview"
+}
