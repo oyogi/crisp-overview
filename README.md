@@ -61,6 +61,9 @@ for 10 seconds after it closes.
 - Integer and fractional display scaling.
 - Desktop OpenGL drivers. With the GLES2 driver the shader runs without
   mipmaps, and very small previews fall back to GNOME's rendering.
+- Extensions that add their own effects to window previews, such as
+  Rounded Window Corners Reborn. Crisp Overview keeps its effect innermost,
+  so those effects receive the sharpened preview.
 
 ## Installation
 
