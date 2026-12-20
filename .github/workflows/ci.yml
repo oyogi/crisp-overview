@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint
+        run: npx eslint
+
+      - name: Validate metadata
+        run: >
+          jq -e '.uuid and .name and .description and .url
+          and (."shell-version" | length > 0)' src/metadata.json
+
+      - name: Pack
+        run: |
+          uuid=$(jq -r .uuid src/metadata.json)
+          mkdir -p dist
+          (cd src && zip -X "../dist/$uuid.shell-extension.zip" metadata.json *.js)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extension
+          path: dist/*.zip
