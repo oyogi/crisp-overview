@@ -14,6 +14,8 @@ const MAX_TEXTURE_SIZE = 8192;
 const KEEP_ALIVE_SECONDS = 10;
 // previews that stop moving are redrawn at full quality after this delay
 const SETTLE_MS = 120;
+// gives up on staying last if another effect keeps moving after this one
+const MAX_REORDERS = 3;
 
 const DECLARATIONS = `
 uniform vec2 crisp_size;
@@ -64,9 +66,11 @@ const captures = new Map();
 const effects = new Set();
 const allocationQueue = new Set();
 const settling = new Set();
+const reorderQueue = new Set();
 let allocationSourceId = 0;
 let cleanupSourceId = 0;
 let settleSourceId = 0;
+let reorderSourceId = 0;
 let basePipeline = null;
 let mipmapped = false;
 
@@ -141,6 +145,31 @@ function scheduleSettle(effect) {
             return GLib.SOURCE_CONTINUE;
 
         settleSourceId = 0;
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+// effects added later by other extensions run inside this one, where they would
+// shrink the window before it is copied, so this effect moves itself last
+function requestReorder(effect) {
+    reorderQueue.add(effect);
+    if (reorderSourceId)
+        return;
+
+    reorderSourceId = GLib.idle_add(GLib.PRIORITY_HIGH, () => {
+        reorderSourceId = 0;
+        const queued = [...reorderQueue];
+        reorderQueue.clear();
+
+        for (const e of queued) {
+            const actor = e.get_actor();
+            if (!actor)
+                continue;
+
+            const name = e.get_name();
+            actor.remove_effect(e);
+            actor.add_effect_with_name(name, e);
+        }
         return GLib.SOURCE_REMOVE;
     });
 }
@@ -300,6 +329,7 @@ export class CrispEffect extends Clutter.Effect {
         this._pipeline = null;
         this._texture = null;
         this._cloneScale = 0;
+        this._reorders = 0;
         this._color = new Cogl.Color();
     }
 
@@ -325,6 +355,13 @@ export class CrispEffect extends Clutter.Effect {
         if (!capture || capture.source !== source ||
             (flags & Clutter.EffectPaintFlags.BYPASS_EFFECT))
             return false;
+
+        const actorEffects = actor.get_effects();
+        if (actorEffects[actorEffects.length - 1] !== this) {
+            if (this._reorders++ < MAX_REORDERS)
+                requestReorder(this);
+            return false;
+        }
 
         const [width, height] = actor.get_size();
         const [sourceWidth, sourceHeight] = source.get_size();
@@ -439,16 +476,18 @@ export function removeAllEffects() {
         effect.get_actor()?.remove_effect(effect);
     effects.clear();
     settling.clear();
+    reorderQueue.clear();
 
     for (const capture of [...captures.values()])
         capture.dispose();
 
-    for (const id of [allocationSourceId, cleanupSourceId, settleSourceId]) {
+    for (const id of [allocationSourceId, cleanupSourceId, settleSourceId, reorderSourceId]) {
         if (id)
             GLib.source_remove(id);
     }
     allocationSourceId = 0;
     cleanupSourceId = 0;
     settleSourceId = 0;
+    reorderSourceId = 0;
     basePipeline = null;
 }
