@@ -7,18 +7,30 @@ import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 
-// without mipmaps the filter reads every texel, so tiny previews use the stock path
-const MAX_FOOTPRINT = 16;
+export const EFFECT_NAME = 'crisp-overview';
+
 const MAX_TEXTURE_SIZE = 8192;
-// unused copies are kept for a while so reopening the overview is instant
-const KEEP_ALIVE_SECONDS = 10;
-// previews that stop moving are redrawn at full quality after this delay
-const SETTLE_MS = 120;
+// widest filter the shader can evaluate without mipmaps
+const MAX_FOOTPRINT = 16;
+// a preview is sharpened once it has kept its size for this long
+const SETTLE_MS = 60;
+const FADE_MS = 120;
+// spreads the work of many previews over a few frames
+const RENDERS_PER_FRAME = 3;
+// windows damaged this often in a row are live, their previews stay stock
+const LIVE_INTERVAL_MS = 100;
+const LIVE_STREAK = 3;
+const LIVE_COOLDOWN_MS = 400;
+// normal and hovered size
+const RENDITIONS_PER_WINDOW = 2;
+const KEEP_ALIVE_SECONDS = 30;
+const SCRATCH_IDLE_SECONDS = 5;
 // gives up on staying last if another effect keeps moving after this one
 const MAX_REORDERS = 3;
 
 const DECLARATIONS = `
 uniform vec2 crisp_size;
+uniform vec2 crisp_limit;
 uniform vec2 crisp_footprint;
 uniform float crisp_level;
 `;
@@ -31,11 +43,11 @@ const FETCH_BASE = `
 vec4 crisp_fetch(sampler2D s, vec2 uv) { return texture2D(s, uv); }
 `;
 
-// exact box filter over the footprint of the screen pixel, two texels per bilinear tap
+// exact box filter over the footprint of the target pixel, two texels per bilinear tap
 const LOOKUP = `
 vec2 center = cogl_tex_coord.st * crisp_size;
 vec2 lo = max(center - 0.5 * crisp_footprint, vec2(0.0));
-vec2 hi = min(center + 0.5 * crisp_footprint, crisp_size);
+vec2 hi = min(center + 0.5 * crisp_footprint, crisp_limit);
 vec2 start = floor(lo);
 vec4 sum = vec4(0.0);
 float y = start.y;
@@ -62,186 +74,285 @@ for (int j = 0; j < 9; j++) {
 cogl_texel = sum / (crisp_footprint.x * crisp_footprint.y);
 `;
 
-const captures = new Map();
+const windows = new Map();
 const effects = new Set();
-const allocationQueue = new Set();
 const settling = new Set();
+const repaintQueue = new Set();
 const reorderQueue = new Set();
-let allocationSourceId = 0;
-let cleanupSourceId = 0;
-let settleSourceId = 0;
-let reorderSourceId = 0;
-let basePipeline = null;
-let mipmapped = false;
+const trash = [];
+const sources = {};
 
-function getBasePipeline(context) {
-    if (!basePipeline) {
-        const driver = GObject.type_name(context.get_driver().constructor.$gtype);
-        mipmapped = !driver.includes('GLES');
+let scratch = null;
+let scratchSize = [0, 0];
+let scratchFailed = '';
+let pipelines = null;
+let stageSignalId = 0;
+let rendersThisFrame = 0;
 
-        basePipeline = Cogl.Pipeline.new(context);
-        basePipeline.set_layer_null_texture(0);
-        basePipeline.set_layer_filters(0, mipmapped
-            ? Cogl.PipelineFilter.LINEAR_MIPMAP_NEAREST
-            : Cogl.PipelineFilter.LINEAR, Cogl.PipelineFilter.LINEAR);
-        basePipeline.set_layer_wrap_mode(0, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
+const nowMs = () => GLib.get_monotonic_time() / 1000;
 
-        const snippet = Cogl.Snippet.new(Cogl.SnippetHook.TEXTURE_LOOKUP,
-            DECLARATIONS + (mipmapped ? FETCH_LEVEL : FETCH_BASE), null);
-        snippet.set_replace(LOOKUP);
-        basePipeline.add_layer_snippet(0, snippet);
-    }
-    return basePipeline;
+function coglContext() {
+    return global.stage.get_context().get_backend().get_cogl_context();
 }
 
-// allocating a framebuffer takes milliseconds, so it happens between frames
-function requestAllocation(capture) {
-    allocationQueue.add(capture);
-    if (allocationSourceId)
+function schedule(key, add) {
+    if (!sources[key])
+        sources[key] = add();
+}
+
+function unschedule(key) {
+    if (sources[key])
+        GLib.source_remove(sources[key]);
+    sources[key] = 0;
+}
+
+function getPipelines() {
+    if (pipelines)
+        return pipelines;
+
+    const context = coglContext();
+    const gles = GObject.type_name(context.get_driver().constructor.$gtype).includes('GLES');
+    const {LINEAR, NEAREST, LINEAR_MIPMAP_NEAREST} = Cogl.PipelineFilter;
+
+    const create = (filter, snippet = null) => {
+        const pipeline = Cogl.Pipeline.new(context);
+        pipeline.set_layer_null_texture(0);
+        pipeline.set_layer_filters(0, filter, filter === NEAREST ? NEAREST : LINEAR);
+        pipeline.set_layer_wrap_mode(0, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
+        if (snippet)
+            pipeline.add_layer_snippet(0, snippet);
+        return pipeline;
+    };
+    const boxFilter = Cogl.Snippet.new(Cogl.SnippetHook.TEXTURE_LOOKUP,
+        DECLARATIONS + (gles ? FETCH_BASE : FETCH_LEVEL), null);
+    boxFilter.set_replace(LOOKUP);
+
+    pipelines = {
+        present: create(NEAREST),
+        filter: create(LINEAR, boxFilter),
+        mipmapped: gles ? null : create(LINEAR_MIPMAP_NEAREST, boxFilter),
+    };
+    return pipelines;
+}
+
+function createBuffer(width, height) {
+    const texture = Cogl.Texture2D.new_with_size(coglContext(), width, height);
+    const framebuffer = Cogl.Offscreen.new_with_texture(texture);
+    try {
+        framebuffer.allocate();
+    } catch {
+        return null;
+    }
+    framebuffer.orthographic(0, 0, width, height, -1, 1);
+    return {texture, framebuffer, width, height};
+}
+
+function emptyTrash() {
+    if (trash.length === 0)
         return;
+    coglContext().flush();
+    for (const {framebuffer, texture} of trash.splice(0)) {
+        framebuffer.run_dispose();
+        texture.run_dispose();
+    }
+}
 
-    allocationSourceId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-        const [next] = allocationQueue;
-        allocationQueue.delete(next);
-        next.allocate();
-
-        if (allocationQueue.size > 0)
-            return GLib.SOURCE_CONTINUE;
-
-        allocationSourceId = 0;
+// returns gpu memory once the frame using the buffer is submitted, instead of
+// whenever the garbage collector runs
+function discard(buffer) {
+    if (!buffer)
+        return;
+    trash.push(buffer);
+    schedule('trash', () => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        sources.trash = 0;
+        emptyTrash();
         return GLib.SOURCE_REMOVE;
-    });
+    }));
+}
+
+// one full resolution buffer shared by all windows, allocated between frames
+function requestScratch(width, height) {
+    if (scratch && scratch.width >= width && scratch.height >= height)
+        return true;
+    if (width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE ||
+        scratchFailed === `${width}x${height}`)
+        return false;
+
+    scratchSize = [Math.max(scratchSize[0], width), Math.max(scratchSize[1], height)];
+    schedule('scratch', () => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        sources.scratch = 0;
+        const [w, h] = scratchSize;
+        discard(scratch);
+        scratch = createBuffer(w, h);
+        if (!scratch)
+            scratchFailed = `${w}x${h}`;
+        for (const effect of effects)
+            effect.queue_repaint();
+        return GLib.SOURCE_REMOVE;
+    }));
+    return false;
+}
+
+function touchScratch() {
+    unschedule('scratchIdle');
+    schedule('scratchIdle', () => GLib.timeout_add_seconds(GLib.PRIORITY_LOW,
+        SCRATCH_IDLE_SECONDS, () => {
+            sources.scratchIdle = 0;
+            discard(scratch);
+            scratch = null;
+            scratchSize = [0, 0];
+            return GLib.SOURCE_REMOVE;
+        }));
+}
+
+function requestRepaint(effect) {
+    repaintQueue.add(effect);
+    schedule('repaint', () => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        sources.repaint = 0;
+        const queued = [...repaintQueue];
+        repaintQueue.clear();
+        for (const e of queued)
+            e.queue_repaint();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
+
+// position and scale of the local origin in device pixels, for axis aligned
+// transforms only
+function project(framebuffer, width, height) {
+    const m = framebuffer.get_modelview_matrix()
+        .multiply(framebuffer.get_projection_matrix()).to_float();
+    const [vx, vy, vw, vh] = framebuffer.get_viewport4fv();
+    const at = (x, y) => {
+        const w = x * m[3] + y * m[7] + m[15];
+        return [
+            vx + (1 + (x * m[0] + y * m[4] + m[12]) / w) * vw / 2,
+            vy + (1 - (x * m[1] + y * m[5] + m[13]) / w) * vh / 2,
+        ];
+    };
+    const [ox, oy] = at(0, 0);
+    const [ax, ay] = at(width, 0);
+    const [bx, by] = at(0, height);
+    const scaleX = (ax - ox) / width;
+    const scaleY = (by - oy) / height;
+    if (!(scaleX > 0 && scaleY > 0) || Math.abs(ay - oy) > 0.01 || Math.abs(bx - ox) > 0.01)
+        return null;
+    return {x: ox, y: oy, scaleX, scaleY};
 }
 
 function scheduleCleanup() {
-    if (cleanupSourceId)
-        GLib.source_remove(cleanupSourceId);
+    unschedule('cleanup');
+    schedule('cleanup', () => GLib.timeout_add_seconds(GLib.PRIORITY_LOW,
+        KEEP_ALIVE_SECONDS, () => {
+            sources.cleanup = 0;
+            for (const entry of [...windows.values()]) {
+                if (entry.users.size === 0)
+                    entry.dispose();
+            }
+            return GLib.SOURCE_REMOVE;
+        }));
+}
 
-    cleanupSourceId = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, KEEP_ALIVE_SECONDS, () => {
-        cleanupSourceId = 0;
-        for (const capture of [...captures.values()]) {
-            if (capture.users.size === 0)
-                capture.dispose();
+function scheduleCooldown() {
+    schedule('cooldown', () => GLib.timeout_add(GLib.PRIORITY_LOW, LIVE_COOLDOWN_MS, () => {
+        let live = false;
+        for (const entry of windows.values()) {
+            entry.coolDown();
+            live ||= entry.live;
         }
+        if (live)
+            return GLib.SOURCE_CONTINUE;
+        sources.cooldown = 0;
         return GLib.SOURCE_REMOVE;
-    });
+    }));
 }
 
 function scheduleSettle(effect) {
     settling.add(effect);
-    if (settleSourceId)
-        return;
-
-    settleSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS, () => {
-        const now = GLib.get_monotonic_time();
+    schedule('settle', () => GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS / 2, () => {
+        const now = nowMs();
         for (const e of settling) {
-            if (now - e.movedAt >= SETTLE_MS * 1000) {
+            if (now - e.movedAt >= SETTLE_MS) {
                 settling.delete(e);
-                e.queue_repaint();
+                e.settle();
             }
         }
-
         if (settling.size > 0)
             return GLib.SOURCE_CONTINUE;
-
-        settleSourceId = 0;
+        sources.settle = 0;
         return GLib.SOURCE_REMOVE;
-    });
+    }));
 }
 
 // effects added later by other extensions run inside this one, where they would
 // shrink the window before it is copied, so this effect moves itself last
 function requestReorder(effect) {
     reorderQueue.add(effect);
-    if (reorderSourceId)
-        return;
-
-    reorderSourceId = GLib.idle_add(GLib.PRIORITY_HIGH, () => {
-        reorderSourceId = 0;
+    schedule('reorder', () => GLib.idle_add(GLib.PRIORITY_HIGH, () => {
+        sources.reorder = 0;
         const queued = [...reorderQueue];
         reorderQueue.clear();
-
         for (const e of queued) {
             const actor = e.get_actor();
             if (!actor)
                 continue;
-
-            const name = e.get_name();
             actor.remove_effect(e);
-            actor.add_effect_with_name(name, e);
+            actor.add_effect_with_name(EFFECT_NAME, e);
         }
         return GLib.SOURCE_REMOVE;
-    });
+    }));
 }
 
-// size in framebuffer pixels of the local vectors (width, 0) and (0, height)
-function projectedSize(framebuffer, width, height) {
-    const m = framebuffer.get_modelview_matrix()
-        .multiply(framebuffer.get_projection_matrix()).to_float();
-    const [, , viewportWidth, viewportHeight] = framebuffer.get_viewport4fv();
-    const project = (x, y) => {
-        const w = x * m[3] + y * m[7] + m[15];
-        return [
-            (x * m[0] + y * m[4] + m[12]) / w * viewportWidth / 2,
-            (x * m[1] + y * m[5] + m[13]) / w * viewportHeight / 2,
-        ];
-    };
-    const [ox, oy] = project(0, 0);
-    const [xx, xy] = project(width, 0);
-    const [yx, yy] = project(0, height);
-    return [Math.hypot(xx - ox, xy - oy), Math.hypot(yx - ox, yy - oy)];
-}
-
-// full resolution copy of a window, shared by every clone of it
-class Capture {
+// sharp images of a window at the exact sizes its previews are shown
+class WindowRenditions {
     static acquire(source, effect) {
-        let capture = captures.get(source);
-        if (!capture) {
-            capture = new Capture(source);
-            captures.set(source, capture);
+        let entry = windows.get(source);
+        if (!entry) {
+            entry = new WindowRenditions(source);
+            windows.set(source, entry);
         }
-        capture.users.add(effect);
-        return capture;
+        entry.users.add(effect);
+        return entry;
     }
 
     constructor(source) {
         this.source = source;
         this.users = new Set();
-        this.texture = null;
-        this.framebuffer = null;
-        this.region = [0, 0, 0, 0];
-        this.scale = 1;
-        this._serial = 0;
-        this._renderedSerial = -1;
-        this._failedSize = '';
+        this.renditions = [];
+        this.serial = 0;
+        this.live = false;
+        this._damagedAt = 0;
+        this._streak = 0;
 
         source.connectObject(
-            'damaged', () => this._serial++,
+            'damaged', () => this.touch(),
             'destroy', () => this.dispose(),
             this);
     }
 
-    get stale() {
-        return this._renderedSerial !== this._serial;
+    // the window painted something new
+    touch() {
+        const now = nowMs();
+        this.serial++;
+        this._streak = now - this._damagedAt < LIVE_INTERVAL_MS ? this._streak + 1 : 0;
+        this._damagedAt = now;
+
+        if (!this.live && this._streak >= LIVE_STREAK) {
+            this.live = true;
+            scheduleCooldown();
+        }
     }
 
-    get size() {
-        const [x0, y0, x1, y1] = this.region;
-        return [x1 - x0, y1 - y0];
+    coolDown() {
+        if (!this.live || nowMs() - this._damagedAt < LIVE_COOLDOWN_MS)
+            return;
+        this.live = false;
+        for (const effect of this.users)
+            effect.queue_repaint();
     }
 
-    markRendered() {
-        this._renderedSerial = this._serial;
-    }
-
-    release(effect) {
-        this.users.delete(effect);
-        if (this.users.size === 0)
-            scheduleCleanup();
-    }
-
-    // true once the framebuffer covers what the window paints, in native pixels
-    prepare() {
+    // area painted by the window, in native pixels
+    region() {
         const {source} = this;
         const scale = source.get_resource_scale();
         const volume = source.get_paint_volume();
@@ -254,70 +365,59 @@ class Capture {
         } else {
             [width, height] = source.get_size();
         }
-
-        const region = [
-            Math.floor(x * scale),
-            Math.floor(y * scale),
-            Math.ceil((x + width) * scale),
-            Math.ceil((y + height) * scale),
-        ];
-        if (region.some((v, i) => v !== this.region[i]) || scale !== this.scale) {
-            this.region = region;
-            this.scale = scale;
-            this._serial++;
-        }
-
-        const [textureWidth, textureHeight] = this.size;
-        if (this.texture?.get_width() === textureWidth &&
-            this.texture?.get_height() === textureHeight)
-            return true;
-
-        if (textureWidth > 0 && textureHeight > 0 &&
-            textureWidth <= MAX_TEXTURE_SIZE && textureHeight <= MAX_TEXTURE_SIZE &&
-            this._failedSize !== `${textureWidth}x${textureHeight}`)
-            requestAllocation(this);
-        return false;
+        const x0 = Math.floor(x * scale);
+        const y0 = Math.floor(y * scale);
+        return {
+            x: x0,
+            y: y0,
+            width: Math.ceil((x + width) * scale) - x0,
+            height: Math.ceil((y + height) * scale) - y0,
+            scale,
+        };
     }
 
-    allocate() {
-        const [width, height] = this.size;
-        if (this.texture?.get_width() === width && this.texture?.get_height() === height)
-            return;
+    find(width, height) {
+        const index = this.renditions.findIndex(r => r.width === width && r.height === height);
+        if (index < 0)
+            return null;
+        const [rendition] = this.renditions.splice(index, 1);
+        this.renditions.unshift(rendition);
+        return rendition;
+    }
 
-        this.texture = null;
-        this.framebuffer = null;
+    add(width, height) {
+        const buffer = createBuffer(width, height);
+        if (!buffer)
+            return null;
+        buffer.serial = -1;
+        this.renditions.unshift(buffer);
+        for (const old of this.renditions.splice(RENDITIONS_PER_WINDOW))
+            discard(old);
+        return buffer;
+    }
 
-        const context = this.source.get_context().get_backend().get_cogl_context();
-        const texture = Cogl.Texture2D.new_with_size(context, width, height);
-        const framebuffer = Cogl.Offscreen.new_with_texture(texture);
-        try {
-            framebuffer.allocate();
-        } catch {
-            this._failedSize = `${width}x${height}`;
-            return;
-        }
-
-        framebuffer.orthographic(0, 0, width, height, -1, 1);
-        this.texture = texture;
-        this.framebuffer = framebuffer;
-        this._renderedSerial = -1;
-
-        for (const effect of this.users)
-            effect.queue_repaint();
+    release(effect) {
+        this.users.delete(effect);
+        if (this.users.size === 0)
+            scheduleCleanup();
     }
 
     dispose() {
-        if (captures.get(this.source) === this)
-            captures.delete(this.source);
-        allocationQueue.delete(this);
+        if (windows.get(this.source) === this)
+            windows.delete(this.source);
         this.source.disconnectObject(this);
         this.users.clear();
-        this.texture = null;
-        this.framebuffer = null;
+        for (const rendition of this.renditions.splice(0))
+            discard(rendition);
     }
 }
 
 export class CrispEffect extends Clutter.Effect {
+    static [GObject.properties] = {
+        'fade': GObject.ParamSpec.double('fade', null, null,
+            GObject.ParamFlags.READWRITE, 0, 1, 0),
+    };
+
     static {
         GObject.registerClass(this);
     }
@@ -325,169 +425,292 @@ export class CrispEffect extends Clutter.Effect {
     constructor() {
         super();
         this.movedAt = 0;
-        this._capture = null;
-        this._pipeline = null;
-        this._texture = null;
-        this._cloneScale = 0;
+        this._window = null;
+        this._present = null;
+        this._shown = null;
+        this._deviceSize = [0, 0];
+        this._settled = false;
+        this._seenSerial = -1;
         this._reorders = 0;
+        this._snapped = false;
         this._color = new Cogl.Color();
     }
 
+    get fade() {
+        return this._fade ?? 0;
+    }
+
+    set fade(value) {
+        if (this._fade === value)
+            return;
+        this._fade = value;
+        this.notify('fade');
+        this.queue_repaint();
+    }
+
     vfunc_set_actor(actor) {
-        this._release();
+        this._detach();
         super.vfunc_set_actor(actor);
 
         if (actor?.source instanceof Meta.WindowActor) {
-            this._capture = Capture.acquire(actor.source, this);
+            this._window = WindowRenditions.acquire(actor.source, this);
             effects.add(this);
+            stageSignalId ||= global.stage.connect('before-paint', () => {
+                rendersThisFrame = 0;
+            });
         }
+    }
+
+    // the preview stopped changing size, fade its sharp image in
+    settle() {
+        const actor = this.get_actor();
+        if (!actor)
+            return;
+
+        if (actor.get_effects().length > 1)
+            this._snapToPixels(actor);
+        this._settled = true;
+        this.fade = 0;
+        actor.ease_property(`@effects.${EFFECT_NAME}.fade`, 1, {
+            duration: FADE_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+    }
+
+    // effects around this one copy the preview as a whole, which only keeps it
+    // sharp when it starts at a whole pixel
+    _snapToPixels(actor) {
+        const extents = actor.get_transformed_extents();
+        const [width] = actor.get_size();
+        const scale = actor.get_resource_scale();
+        const ratio = extents.size.width / width * scale;
+        const offsetX = Math.round(extents.origin.x * scale) - extents.origin.x * scale;
+        const offsetY = Math.round(extents.origin.y * scale) - extents.origin.y * scale;
+        if (!(ratio > 0) || (Math.abs(offsetX) < 0.01 && Math.abs(offsetY) < 0.01))
+            return;
+        actor.translation_x += offsetX / ratio;
+        actor.translation_y += offsetY / ratio;
+        this._snapped = true;
     }
 
     vfunc_paint_node(node, paintContext, flags) {
         const actor = this.get_actor();
-        if (!this._paintCrisp(node, paintContext, flags, actor))
+        const image = this._prepare(paintContext, flags, actor);
+
+        if (!image || this.fade < 1)
             node.add_child(Clutter.ActorNode.new(actor, -1));
+        if (image)
+            this._paintImage(node, actor, image);
     }
 
-    _paintCrisp(node, paintContext, flags, actor) {
-        const capture = this._capture;
+    // the sharp image to show and how to refresh it, or null for the stock preview
+    _prepare(paintContext, flags, actor) {
+        const entry = this._window;
         const {source} = actor;
-        if (!capture || capture.source !== source ||
+        if (!entry || entry.source !== source ||
             (flags & Clutter.EffectPaintFlags.BYPASS_EFFECT))
-            return false;
+            return null;
 
         const actorEffects = actor.get_effects();
         if (actorEffects[actorEffects.length - 1] !== this) {
             if (this._reorders++ < MAX_REORDERS)
                 requestReorder(this);
-            return false;
+            return null;
         }
 
         const [width, height] = actor.get_size();
         const [sourceWidth, sourceHeight] = source.get_size();
-        if (!width || !height || !sourceWidth || !sourceHeight || !capture.prepare())
-            return false;
+        if (!width || !height || !sourceWidth || !sourceHeight)
+            return null;
+        const device = project(paintContext.get_framebuffer(), width, height);
+        if (!device)
+            return null;
 
-        // native window pixels per local unit of the clone
-        const scaleX = capture.scale * sourceWidth / width;
-        const scaleY = capture.scale * sourceHeight / height;
-        const [pixelsX, pixelsY] =
-            projectedSize(paintContext.get_framebuffer(), width, height);
-        const footprintX = scaleX * width / pixelsX;
-        const footprintY = scaleY * height / pixelsY;
-        if (!(footprintX > 0 && footprintY > 0))
-            return false;
-
-        const {texture} = capture;
-        const pipeline = this._ensurePipeline(texture);
-        if (!mipmapped && (footprintX > MAX_FOOTPRINT || footprintY > MAX_FOOTPRINT))
-            return false;
-
-        // a clone changes scale on every frame of an animation
-        const cloneScale = width / sourceWidth;
-        const moving = cloneScale !== this._cloneScale;
-        const repainted = !moving && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY);
-        this._cloneScale = cloneScale;
-        if (moving) {
-            this.movedAt = GLib.get_monotonic_time();
+        const deviceWidth = width * device.scaleX;
+        const deviceHeight = height * device.scaleY;
+        if (Math.abs(deviceWidth - this._deviceSize[0]) > 0.01 ||
+            Math.abs(deviceHeight - this._deviceSize[1]) > 0.01) {
+            this._deviceSize = [deviceWidth, deviceHeight];
+            this._settled = false;
+            this.movedAt = nowMs();
             scheduleSettle(this);
         }
 
-        // at rest a screen pixel spans two to four texels of the sampled level,
-        // so the averaging inside the level barely widens the filter; while
-        // moving, one to two texels keep every frame cheap
-        const [textureWidth, textureHeight] = capture.size;
-        const span = Math.min(footprintX, footprintY) / (moving ? 1 : 2);
-        const level = mipmapped
-            ? Math.min(Math.max(Math.floor(Math.log2(span)), 0),
-                Math.floor(Math.log2(Math.max(textureWidth, textureHeight))))
-            : 0;
-        const levelWidth = Math.max(Math.floor(textureWidth / 2 ** level), 1);
-        const levelHeight = Math.max(Math.floor(textureHeight / 2 ** level), 1);
+        // dirty without new damage means an effect on the window changed it
+        if (this._settled && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) &&
+            entry.serial === this._seenSerial)
+            entry.touch();
+        this._seenSerial = entry.serial;
 
-        const opacity = actor.get_paint_opacity() / 255;
+        if (!this._settled || entry.live)
+            return null;
+
+        const region = entry.region();
+        if (region.width <= 0 || region.height <= 0)
+            return null;
+        // native window pixels per local unit of the clone
+        const nativeX = region.scale * sourceWidth / width;
+        const nativeY = region.scale * sourceHeight / height;
+        const imageWidth = Math.max(Math.round(region.width / nativeX * device.scaleX), 1);
+        const imageHeight = Math.max(Math.round(region.height / nativeY * device.scaleY), 1);
+        const footprint = Math.max(region.width / imageWidth, region.height / imageHeight);
+        if (imageWidth > MAX_TEXTURE_SIZE || imageHeight > MAX_TEXTURE_SIZE ||
+            (!getPipelines().mipmapped && footprint > MAX_FOOTPRINT))
+            return null;
+
+        let rendition = entry.find(imageWidth, imageHeight);
+        let refresh = null;
+        if (rendition?.serial !== entry.serial) {
+            if (!requestScratch(region.width, region.height)) {
+                if (!rendition)
+                    return null;
+            } else if (rendersThisFrame < RENDERS_PER_FRAME) {
+                rendition ??= entry.add(imageWidth, imageHeight);
+                if (!rendition)
+                    return null;
+                rendition.serial = entry.serial;
+                rendersThisFrame++;
+                refresh = {region, nativeX, nativeY};
+            } else {
+                requestRepaint(this);
+                if (!rendition)
+                    return null;
+            }
+        }
+
+        // whole device pixels, so nothing resamples the image again
+        const originX = region.x / nativeX;
+        const originY = region.y / nativeY;
+        const deviceX = device.x + originX * device.scaleX;
+        const deviceY = device.y + originY * device.scaleY;
+        const x = originX + (Math.round(deviceX) - deviceX) / device.scaleX;
+        const y = originY + (Math.round(deviceY) - deviceY) / device.scaleY;
+        return {
+            rendition,
+            refresh,
+            box: new Clutter.ActorBox({
+                x1: x,
+                y1: y,
+                x2: x + imageWidth / device.scaleX,
+                y2: y + imageHeight / device.scaleY,
+            }),
+        };
+    }
+
+    _paintImage(node, actor, {rendition, refresh, box}) {
+        this._present ??= getPipelines().present.copy();
+        if (this._shown !== rendition) {
+            this._present.set_layer_texture(0, rendition.texture);
+            this._shown = rendition;
+        }
+        const opacity = actor.get_paint_opacity() / 255 * this.fade;
         this._color.init_from_4f(opacity, opacity, opacity, opacity);
-        pipeline.set_color(this._color);
-        pipeline.set_uniform_float(this._sizeLocation, 2, 1, [levelWidth, levelHeight]);
-        pipeline.set_uniform_float(this._footprintLocation, 2, 1, [
-            footprintX * levelWidth / textureWidth,
-            footprintY * levelHeight / textureHeight,
-        ]);
-        pipeline.set_uniform_1f(this._levelLocation, level);
+        this._present.set_color(this._color);
 
-        const [x0, y0, x1, y1] = capture.region;
-        const box = new Clutter.ActorBox({
-            x1: x0 / scaleX,
-            y1: y0 / scaleY,
-            x2: x1 / scaleX,
-            y2: y1 / scaleY,
-        });
-
-        // a dirty clone at an unchanged scale means the window repainted for a
-        // reason other than damage, e.g. an effect on it
-        if (capture.stale || repainted) {
-            capture.markRendered();
-
-            const transform = new Graphene.Matrix().init_scale(scaleX, scaleY, 1);
-            transform.translate(new Graphene.Point3D({x: -x0, y: -y0, z: 0}));
-            capture.framebuffer.set_modelview_matrix(transform);
-
-            const layerNode = Clutter.LayerNode.new_to_framebuffer(
-                capture.framebuffer, pipeline);
-            layerNode.add_rectangle(box);
-            node.add_child(layerNode);
-            layerNode.add_child(Clutter.ActorNode.new(actor, 255));
-        } else {
-            const pipelineNode = Clutter.PipelineNode.new(pipeline);
-            pipelineNode.add_rectangle(box);
-            node.add_child(pipelineNode);
+        if (!refresh) {
+            const image = Clutter.PipelineNode.new(this._present);
+            image.add_rectangle(box);
+            node.add_child(image);
+            return;
         }
-        return true;
+
+        // window at native size -> shared scratch -> filtered rendition -> screen
+        const image = Clutter.LayerNode.new_to_framebuffer(rendition.framebuffer, this._present);
+        image.add_rectangle(box);
+        node.add_child(image);
+        const filter = this._filterNode(rendition, refresh);
+        image.add_child(filter);
+        filter.add_child(Clutter.ActorNode.new(actor, 255));
+        touchScratch();
     }
 
-    _ensurePipeline(texture) {
-        if (!this._pipeline) {
-            this._pipeline = getBasePipeline(texture.get_context()).copy();
-            this._sizeLocation = this._pipeline.get_uniform_location('crisp_size');
-            this._footprintLocation =
-                this._pipeline.get_uniform_location('crisp_footprint');
-            this._levelLocation = this._pipeline.get_uniform_location('crisp_level');
-        }
-        if (this._texture !== texture) {
-            this._pipeline.set_layer_texture(0, texture);
-            this._texture = texture;
-        }
-        return this._pipeline;
+    _filterNode(rendition, {region, nativeX, nativeY}) {
+        const {filter, mipmapped} = getPipelines();
+        const footprintX = region.width / rendition.width;
+        const footprintY = region.height / rendition.height;
+        // four to eight texels per pixel keep the averaging inside a level negligible
+        const level = mipmapped
+            ? Math.max(Math.floor(Math.log2(Math.min(footprintX, footprintY) / 4)), 0)
+            : 0;
+        const pipeline = level > 0 ? mipmapped : filter;
+        const levelWidth = Math.max(Math.floor(scratch.width / 2 ** level), 1);
+        const levelHeight = Math.max(Math.floor(scratch.height / 2 ** level), 1);
+        const ratioX = levelWidth / scratch.width;
+        const ratioY = levelHeight / scratch.height;
+
+        pipeline.set_layer_texture(0, scratch.texture);
+        const uniforms = {
+            'crisp_size': [levelWidth, levelHeight],
+            'crisp_limit': [region.width * ratioX, region.height * ratioY],
+            'crisp_footprint': [footprintX * ratioX, footprintY * ratioY],
+        };
+        for (const [name, value] of Object.entries(uniforms))
+            pipeline.set_uniform_float(pipeline.get_uniform_location(name), 2, 1, value);
+        pipeline.set_uniform_1f(pipeline.get_uniform_location('crisp_level'), level);
+
+        // cogl defers drawing, so an earlier window this frame may still have to
+        // read the scratch before it is overwritten
+        if (rendersThisFrame > 1)
+            coglContext().flush();
+
+        const transform = new Graphene.Matrix().init_scale(nativeX, nativeY, 1);
+        transform.translate(new Graphene.Point3D({x: -region.x, y: -region.y, z: 0}));
+        scratch.framebuffer.set_modelview_matrix(transform);
+
+        const node = Clutter.LayerNode.new_to_framebuffer(scratch.framebuffer, pipeline);
+        node.add_texture_rectangle(
+            new Clutter.ActorBox({x1: 0, y1: 0, x2: rendition.width, y2: rendition.height}),
+            0, 0, region.width / scratch.width, region.height / scratch.height);
+        return node;
     }
 
-    _release() {
+    _detach() {
         effects.delete(this);
         settling.delete(this);
-        this._capture?.release(this);
-        this._capture = null;
-        this._pipeline = null;
-        this._texture = null;
-        this._cloneScale = 0;
+        repaintQueue.delete(this);
+        this._window?.release(this);
+        this._window = null;
+        this._present = null;
+        this._shown = null;
+        this._settled = false;
+        this._deviceSize = [0, 0];
+
+        if (effects.size === 0 && stageSignalId) {
+            global.stage.disconnect(stageSignalId);
+            stageSignalId = 0;
+        }
+    }
+
+    // undoes the changes made to the preview, only called while it is alive
+    restore() {
+        const actor = this.get_actor();
+        if (!actor)
+            return;
+        if (this._snapped) {
+            actor.translation_x = 0;
+            actor.translation_y = 0;
+        }
+        actor.remove_effect(this);
     }
 }
 
 export function removeAllEffects() {
     for (const effect of [...effects])
-        effect.get_actor()?.remove_effect(effect);
+        effect.restore();
     effects.clear();
     settling.clear();
+    repaintQueue.clear();
     reorderQueue.clear();
 
-    for (const capture of [...captures.values()])
-        capture.dispose();
+    for (const entry of [...windows.values()])
+        entry.dispose();
+    discard(scratch);
+    scratch = null;
+    scratchSize = [0, 0];
+    scratchFailed = '';
 
-    for (const id of [allocationSourceId, cleanupSourceId, settleSourceId, reorderSourceId]) {
-        if (id)
-            GLib.source_remove(id);
-    }
-    allocationSourceId = 0;
-    cleanupSourceId = 0;
-    settleSourceId = 0;
-    reorderSourceId = 0;
-    basePipeline = null;
+    for (const key of Object.keys(sources))
+        unschedule(key);
+    emptyTrash();
+    pipelines = null;
 }

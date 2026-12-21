@@ -6,9 +6,7 @@ import Shell from 'gi://Shell';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import {CrispEffect, removeAllEffects} from './effect.js';
-
-const EFFECT_NAME = 'crisp-overview';
+import {CrispEffect, EFFECT_NAME, removeAllEffects} from './effect.js';
 
 function addEffect(actor) {
     if (actor instanceof Clutter.Clone && !actor.get_effect(EFFECT_NAME))
