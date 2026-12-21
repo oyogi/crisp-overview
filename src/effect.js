@@ -34,6 +34,8 @@ const arrangeQueue = new Set();
 
 let imageBytes = 0;
 let rendersThisFrame = 0;
+// scale of the monitor being painted, 0 in between, when screenshots are taken
+let paintedScale = 0;
 
 // a preview can be drawn moving and sharpened in the same frame, sharing one
 // buffer would show one of them at the scale of the other
@@ -75,6 +77,16 @@ function createImageBuffer(width, height) {
 function inTransition(actor) {
     const preview = actor?.get_parent()?.get_parent();
     return preview?._overviewAdjustment?.getStateTransitionParams?.().transitioning ?? false;
+}
+
+function isSameSize(a, b) {
+    return Math.abs(a[0] - b[0]) < 0.01 && Math.abs(a[1] - b[1]) < 0.01;
+}
+
+// screenshots and monitors with a lower scale paint a preview at other sizes,
+// the one that counts is on the sharpest monitor it touches
+function isMainPaint(actor) {
+    return actor.peek_stage_views().every(view => view.get_scale() <= paintedScale);
 }
 
 function scheduleSettle(effect) {
@@ -141,7 +153,11 @@ export class CrispEffect extends Clutter.Effect {
             if (effects.size === 0) {
                 global.stage.connectObject(
                     'before-update', () => arrangeEffects(),
-                    'before-paint', () => (rendersThisFrame = 0),
+                    'before-paint', (_stage, view) => {
+                        paintedScale = view.get_scale();
+                        rendersThisFrame = 0;
+                    },
+                    'after-paint', () => (paintedScale = 0),
                     effects);
             }
             effects.add(this);
@@ -232,7 +248,7 @@ export class CrispEffect extends Clutter.Effect {
         // has the buffer ready by the time the preview settles
         if (view && !this._settled)
             imageScratch.request(view.region.width, view.region.height);
-        const atRest = view && this._settled && !view.cloned && !this._window.live;
+        const atRest = view?.fits && this._settled && !this._window.live;
         const image = atRest ? this._prepareImage(view) : null;
 
         if (!image || this._fade < 1) {
@@ -272,10 +288,10 @@ export class CrispEffect extends Clutter.Effect {
         if (!device)
             return null;
 
-        // the magnifier paints previews once more at another size
-        const cloned = actor.is_in_clone_paint();
-        if (!cloned)
-            this._track(width * device.scaleX, height * device.scaleY, flags);
+        const size = [width * device.scaleX, height * device.scaleY];
+        // the magnifier paints previews once more
+        if (!actor.is_in_clone_paint())
+            this._track(size, isMainPaint(actor), flags);
         entry.checkEffects();
 
         const region = entry.region();
@@ -285,7 +301,7 @@ export class CrispEffect extends Clutter.Effect {
         const nativeX = region.scale * sourceWidth / width;
         const nativeY = region.scale * sourceHeight / height;
         return {
-            cloned,
+            fits: isSameSize(size, this._deviceSize),
             hasEffects: entry.hasEffects,
             device,
             region,
@@ -297,10 +313,9 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     // notices when the preview changes size and when the window changed
-    _track(deviceWidth, deviceHeight, flags) {
-        if (Math.abs(deviceWidth - this._deviceSize[0]) > 0.01 ||
-            Math.abs(deviceHeight - this._deviceSize[1]) > 0.01) {
-            this._deviceSize = [deviceWidth, deviceHeight];
+    _track(size, isMain, flags) {
+        if (isMain && !isSameSize(size, this._deviceSize)) {
+            this._deviceSize = size;
             this.unsettle();
         }
 
