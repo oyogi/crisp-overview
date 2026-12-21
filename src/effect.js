@@ -110,13 +110,12 @@ const windows = new Map();
 const effects = new Set();
 const settling = new Set();
 const repaintQueue = new Set();
-const reorderQueue = new Set();
+const arrangeQueue = new Set();
 const spares = [];
 const trash = [];
 const sources = {};
 
 let pipelines = null;
-let stageSignalId = 0;
 let rendersThisFrame = 0;
 
 const nowMs = () => GLib.get_monotonic_time() / 1000;
@@ -395,26 +394,6 @@ function isRedundantFilter(effect) {
     return GObject.type_name(effect.constructor.$gtype).includes('linear_filter_effect');
 }
 
-// effects added later by other extensions run inside this one, where they would
-// shrink the window before it is copied, so this effect moves itself last
-function requestReorder(effect) {
-    reorderQueue.add(effect);
-    schedule('reorder', () => GLib.idle_add(GLib.PRIORITY_HIGH, () => {
-        sources.reorder = 0;
-        const queued = [...reorderQueue];
-        reorderQueue.clear();
-        for (const e of queued) {
-            const actor = e.get_actor();
-            if (!actor)
-                continue;
-            e.silenceRedundantFilters(actor);
-            actor.remove_effect(e);
-            actor.add_effect_with_name(EFFECT_NAME, e);
-        }
-        return GLib.SOURCE_REMOVE;
-    }));
-}
-
 // sharp images of a window at the exact sizes its previews are shown
 class WindowRenditions {
     static acquire(source, effect) {
@@ -433,6 +412,7 @@ class WindowRenditions {
         this.renditions = [];
         this.serial = 0;
         this.live = false;
+        this.hasEffects = false;
         this._damagedAt = 0;
         this._streak = 0;
 
@@ -461,6 +441,26 @@ class WindowRenditions {
         this.live = false;
         for (const effect of this.users)
             effect.queue_repaint();
+    }
+
+    // effects on the window, like rounded corners, keep a full size copy of it.
+    // mutter fills it from a half size texture when a workspace thumbnail is
+    // drawn first, which would blur the previews too, so that is turned off
+    checkEffects() {
+        const found = [this.source, ...this.source.get_children()]
+            .flatMap(actor => actor.get_effects().filter(effect => effect.enabled));
+        if (this.hasEffects === found.length > 0)
+            return;
+        this.hasEffects = !this.hasEffects;
+        this._allowHalfSize(this.source, !this.hasEffects);
+        for (const effect of found)
+            effect.queue_repaint();
+    }
+
+    _allowHalfSize(actor, allowed) {
+        actor.get_texture?.()?.set_create_mipmaps(allowed);
+        for (const child of actor.get_children())
+            this._allowHalfSize(child, allowed);
     }
 
     // area painted by the window, in native pixels
@@ -510,8 +510,12 @@ class WindowRenditions {
 
     release(effect) {
         this.users.delete(effect);
-        if (this.users.size === 0)
-            scheduleCleanup();
+        if (this.users.size > 0)
+            return;
+        if (this.hasEffects)
+            this._allowHalfSize(this.source, true);
+        this.hasEffects = false;
+        scheduleCleanup();
     }
 
     dispose() {
@@ -519,9 +523,18 @@ class WindowRenditions {
             windows.delete(this.source);
         this.source.disconnectObject(this);
         this.users.clear();
+        this.hasEffects = false;
         for (const {buffer} of this.renditions.splice(0))
             releaseBuffer(buffer);
     }
+}
+
+// runs before each frame is laid out, so that nothing is painted out of order
+function arrangeEffects() {
+    const queued = [...arrangeQueue];
+    arrangeQueue.clear();
+    for (const effect of queued)
+        effect.arrange();
 }
 
 export class CrispEffect extends Clutter.Effect {
@@ -556,19 +569,31 @@ export class CrispEffect extends Clutter.Effect {
 
         if (actor?.source instanceof Meta.WindowActor) {
             this._window = WindowRenditions.acquire(actor.source, this);
+            arrangeQueue.add(this);
+            if (effects.size === 0) {
+                global.stage.connectObject(
+                    'before-update', () => arrangeEffects(),
+                    'before-paint', () => (rendersThisFrame = 0),
+                    effects);
+            }
             effects.add(this);
-            stageSignalId ||= global.stage.connect('before-paint', () => {
-                rendersThisFrame = 0;
-            });
         }
     }
 
-    silenceRedundantFilters(actor) {
-        for (const effect of actor.get_effects()) {
+    // effects added by other extensions run inside this one, where they would
+    // shrink the window before it is copied, so this effect moves itself last
+    arrange() {
+        const actor = this.get_actor();
+        const actorEffects = actor?.get_effects() ?? [];
+        for (const effect of actorEffects) {
             if (effect !== this && effect.enabled && isRedundantFilter(effect)) {
                 effect.enabled = false;
                 this._silenced.push(effect);
             }
+        }
+        if (actor && actorEffects.at(-1) !== this && this._reorders++ < MAX_REORDERS) {
+            actor.remove_effect(this);
+            actor.add_effect_with_name(EFFECT_NAME, this);
         }
     }
 
@@ -578,7 +603,7 @@ export class CrispEffect extends Clutter.Effect {
         if (!actor)
             return;
 
-        if (actor.get_effects().length > 1)
+        if (actor.get_effects().some(effect => effect !== this && effect.enabled))
             this._snapToPixels(actor);
         this._settled = true;
         // easing a property of the preview would mark it as changed at the end
@@ -632,10 +657,11 @@ export class CrispEffect extends Clutter.Effect {
             (flags & Clutter.EffectPaintFlags.BYPASS_EFFECT))
             return null;
 
-        const actorEffects = actor.get_effects();
-        if (actorEffects[actorEffects.length - 1] !== this) {
-            if (this._reorders++ < MAX_REORDERS)
-                requestReorder(this);
+        if (actor.get_effects().at(-1) !== this) {
+            if (this._reorders < MAX_REORDERS) {
+                arrangeQueue.add(this);
+                requestRepaint(this);
+            }
             return null;
         }
 
@@ -664,6 +690,7 @@ export class CrispEffect extends Clutter.Effect {
         this._seenSerial = entry.serial;
         if (entry.live)
             return null;
+        entry.checkEffects();
 
         const region = entry.region();
         if (region.width <= 0 || region.height <= 0)
@@ -689,8 +716,11 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     _smoothNode(actor, {region, nativeX, nativeY, footprintX, footprintY}) {
-        // painting the window at half size is an exact average of its pixels
-        const reduction = Math.min(footprintX, footprintY) >= 2 ? 0.5 : 1;
+        // painting the window at half size is an exact average of its pixels, but
+        // effects on it are drawn without averaging
+        const reduction = Math.min(footprintX, footprintY) >= 2 && !this._window.hasEffects
+            ? 0.5
+            : 1;
         const width = Math.ceil(region.width * reduction);
         const height = Math.ceil(region.height * reduction);
         const node = this._scratchNode({
@@ -848,6 +878,7 @@ export class CrispEffect extends Clutter.Effect {
         effects.delete(this);
         settling.delete(this);
         repaintQueue.delete(this);
+        arrangeQueue.delete(this);
         this._window?.release(this);
         this._window = null;
         this._present = null;
@@ -857,10 +888,8 @@ export class CrispEffect extends Clutter.Effect {
         this._fadeIn = null;
         this._deviceSize = [0, 0];
 
-        if (effects.size === 0 && stageSignalId) {
-            global.stage.disconnect(stageSignalId);
-            stageSignalId = 0;
-        }
+        if (effects.size === 0)
+            global.stage.disconnectObject(effects);
     }
 
     // undoes the changes made to the preview, only called while it is alive
@@ -881,10 +910,11 @@ export class CrispEffect extends Clutter.Effect {
 export function removeAllEffects() {
     for (const effect of [...effects])
         effect.restore();
+    global.stage.disconnectObject(effects);
     effects.clear();
     settling.clear();
     repaintQueue.clear();
-    reorderQueue.clear();
+    arrangeQueue.clear();
 
     for (const entry of [...windows.values()])
         entry.dispose();
