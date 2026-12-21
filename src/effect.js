@@ -105,12 +105,13 @@ vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
 
 // filter for previews in motion, where an average makes text flicker because
 // every size lines up differently with the pixels of the window. eight taps are
-// spread so that a line weighs the same wherever it falls on the pixel grid, the
+// spread over a pixel so that a line weighs the same wherever it falls on the
+// grid, a little closer because reading between pixels smooths as well. the
 // center and the corners give back the contrast this costs. single taps differ
-// more than the pixels of a settled image, so a share of that is enough
+// more than the pixels of a settled image, so a share of its contrast is enough
 const MOTION = `
 vec2 uv = cogl_tex_coord.st;
-vec2 unit = crisp_pixel / 8.0;
+vec2 unit = 0.95 * crisp_pixel / 8.0;
 vec4 smoothed = (crisp_pair(cogl_sampler, uv, unit * vec2(1.0, 5.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(5.0, 1.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(1.0, -3.0)) +
@@ -122,7 +123,7 @@ vec4 b = crisp_fetch(cogl_sampler, uv + crisp_pixel);
 vec4 c = crisp_fetch(cogl_sampler, uv - across);
 vec4 d = crisp_fetch(cogl_sampler, uv + across);
 vec4 color = smoothed + crisp_contrast * (center - (a + b + c + d) / 4.0);
-cogl_texel = crisp_sharpen(clamp(color, 0.0, 1.0), 0.7, center.rgb, a.rgb, b.rgb, c.rgb, d.rgb);
+cogl_texel = crisp_sharpen(clamp(color, 0.0, 1.0), 0.45, center.rgb, a.rgb, b.rgb, c.rgb, d.rgb);
 `;
 
 const PRESENT_DECLARATIONS = `
@@ -782,7 +783,7 @@ export class CrispEffect extends Clutter.Effect {
             // reading between pixels blurs more the fewer of them there are, this
             // keeps the sharpness steady while the size changes
             'crisp_contrast': [
-                (halvings > 0 ? 0.56 : 0.45) * 4 ** (painted + level) / footprint ** 2,
+                (halvings > 0 ? 0.42 : 0.27) * 2 ** (painted + level) / footprint,
             ],
         });
         const node = this._scratchNode(buffer, pipeline, scaleX, scaleY, -left, -top);
