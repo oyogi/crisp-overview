@@ -15,9 +15,9 @@
 </div>
 
 GNOME shrinks window previews with a cheap filter, so text comes out jagged or
-blurry. Crisp Overview draws each preview from a full resolution copy of the
-window, averaged exactly on the GPU, and only redraws it when the window
-changes.
+blurry. Crisp Overview makes one sharp image of each window, averaged exactly
+on the GPU, shows it pixel for pixel and refreshes it when the window changes.
+Animations stay as light as GNOME's own.
 
 ## Install
 
