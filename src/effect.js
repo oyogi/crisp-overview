@@ -7,6 +7,8 @@ import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 
+import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
+
 export const EFFECT_NAME = 'crisp-overview';
 
 const MAX_TEXTURE_SIZE = 8192;
@@ -113,9 +115,6 @@ const spares = [];
 const trash = [];
 const sources = {};
 
-let scratch = null;
-let scratchSize = [0, 0];
-let scratchFailed = '';
 let pipelines = null;
 let stageSignalId = 0;
 let rendersThisFrame = 0;
@@ -228,40 +227,73 @@ function releaseBuffer(buffer) {
         discard(old);
 }
 
-// one full resolution buffer shared by all windows, allocated between frames
-function requestScratch(width, height) {
-    if (scratch && scratch.width >= width && scratch.height >= height)
-        return true;
-    if (width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE ||
-        scratchFailed === `${width}x${height}`)
-        return false;
+// buffer that windows are painted into one after another, allocated between
+// frames and freed once unused
+class Scratch {
+    constructor(name) {
+        this._name = name;
+        this._size = [0, 0];
+        this._limit = Infinity;
+        this._usedAt = 0;
+        this.buffer = null;
+    }
 
-    scratchSize = [Math.max(scratchSize[0], width), Math.max(scratchSize[1], height)];
-    schedule('scratch', () => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-        sources.scratch = 0;
-        const [w, h] = scratchSize;
-        discard(scratch);
-        scratch = createBuffer(w, h);
-        if (!scratch)
-            scratchFailed = `${w}x${h}`;
-        for (const effect of effects)
-            effect.queue_repaint();
-        return GLib.SOURCE_REMOVE;
-    }));
-    return false;
-}
+    // whether a window of this size can be painted now
+    request(width, height) {
+        const {buffer} = this;
+        if (buffer && buffer.width >= width && buffer.height >= height) {
+            this._usedAt = nowMs();
+            return true;
+        }
+        const w = Math.max(this._size[0], width);
+        const h = Math.max(this._size[1], height);
+        if (w > MAX_TEXTURE_SIZE || h > MAX_TEXTURE_SIZE || w * h >= this._limit)
+            return false;
 
-function touchScratch() {
-    unschedule('scratchIdle');
-    schedule('scratchIdle', () => GLib.timeout_add_seconds(GLib.PRIORITY_LOW,
-        SCRATCH_IDLE_SECONDS, () => {
-            sources.scratchIdle = 0;
-            discard(scratch);
-            scratch = null;
-            scratchSize = [0, 0];
+        this._size = [w, h];
+        schedule(this._name, () => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            sources[this._name] = 0;
+            this._allocate();
             return GLib.SOURCE_REMOVE;
         }));
+        return false;
+    }
+
+    _allocate() {
+        const [width, height] = this._size;
+        const idle = `${this._name}-idle`;
+        discard(this.buffer);
+        this.buffer = createBuffer(width, height);
+        this._usedAt = nowMs();
+        if (!this.buffer) {
+            this._limit = this._size[0] * this._size[1];
+            this._size = [0, 0];
+        }
+
+        schedule(idle, () => GLib.timeout_add_seconds(GLib.PRIORITY_LOW,
+            SCRATCH_IDLE_SECONDS, () => {
+                if (nowMs() - this._usedAt < SCRATCH_IDLE_SECONDS * 1000)
+                    return GLib.SOURCE_CONTINUE;
+                sources[idle] = 0;
+                this.drop();
+                return GLib.SOURCE_REMOVE;
+            }));
+        for (const effect of effects)
+            effect.queue_repaint();
+    }
+
+    drop() {
+        discard(this.buffer);
+        this.buffer = null;
+        this._size = [0, 0];
+        this._limit = Infinity;
+    }
 }
+
+// a preview can be drawn moving and sharpened in the same frame, sharing one
+// buffer would show one of them at the scale of the other
+const motionScratch = new Scratch('motion');
+const imageScratch = new Scratch('image');
 
 function requestRepaint(effect) {
     repaintQueue.add(effect);
@@ -493,11 +525,6 @@ class WindowRenditions {
 }
 
 export class CrispEffect extends Clutter.Effect {
-    static [GObject.properties] = {
-        'fade': GObject.ParamSpec.double('fade', null, null,
-            GObject.ParamFlags.READWRITE, 0, 1, 0),
-    };
-
     static {
         GObject.registerClass(this);
     }
@@ -510,6 +537,7 @@ export class CrispEffect extends Clutter.Effect {
         this._shown = null;
         this._deviceSize = [0, 0];
         this._settled = false;
+        this._fadeIn = null;
         this._seenSerial = -1;
         this._reorders = 0;
         this._snapped = false;
@@ -517,16 +545,9 @@ export class CrispEffect extends Clutter.Effect {
         this._color = new Cogl.Color();
     }
 
-    get fade() {
-        return this._fade ?? 0;
-    }
-
-    set fade(value) {
-        if (this._fade === value)
-            return;
-        this._fade = value;
-        this.notify('fade');
-        this.queue_repaint();
+    // how much of the settled look is shown over the moving one
+    get _fade() {
+        return this._fadeIn?.is_playing() ? this._fadeIn.get_progress() : 1;
     }
 
     vfunc_set_actor(actor) {
@@ -560,11 +581,17 @@ export class CrispEffect extends Clutter.Effect {
         if (actor.get_effects().length > 1)
             this._snapToPixels(actor);
         this._settled = true;
-        this.fade = 0;
-        actor.ease_property(`@effects.${EFFECT_NAME}.fade`, 1, {
-            duration: FADE_MS,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        // easing a property of the preview would mark it as changed at the end
+        // and render its image once more
+        this._fadeIn?.stop();
+        this._fadeIn = new Clutter.Timeline({
+            actor,
+            duration: adjustAnimationTime(FADE_MS),
+            progress_mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         });
+        this._fadeIn.connect('new-frame', () => this.queue_repaint());
+        this._fadeIn.start();
+        this.queue_repaint();
     }
 
     // effects around this one copy the preview as a whole, which only keeps it
@@ -588,7 +615,7 @@ export class CrispEffect extends Clutter.Effect {
         const view = this._view(paintContext, flags, actor);
         const image = view && this._settled ? this._image(view) : null;
 
-        if (!image || this.fade < 1) {
+        if (!image || this._fade < 1) {
             node.add_child(view && this._canSmooth(view)
                 ? this._smoothNode(actor, view)
                 : Clutter.ActorNode.new(actor, -1));
@@ -658,7 +685,7 @@ export class CrispEffect extends Clutter.Effect {
     _canSmooth({region, footprintX, footprintY}) {
         const footprint = Math.min(footprintX, footprintY);
         return footprint > 1 / SMOOTH_BELOW && footprint <= MAX_FOOTPRINT &&
-            requestScratch(region.width, region.height);
+            motionScratch.request(region.width, region.height);
     }
 
     _smoothNode(actor, {region, nativeX, nativeY, footprintX, footprintY}) {
@@ -667,6 +694,7 @@ export class CrispEffect extends Clutter.Effect {
         const width = Math.ceil(region.width * reduction);
         const height = Math.ceil(region.height * reduction);
         const node = this._scratchNode({
+            scratch: motionScratch.buffer,
             region, nativeX, nativeY, reduction, width, height,
             footprintX: footprintX * reduction,
             footprintY: footprintY * reduction,
@@ -694,7 +722,7 @@ export class CrispEffect extends Clutter.Effect {
         let rendition = entry.find(width, height);
         if (rendition?.serial === entry.serial)
             return {rendition, refresh: false};
-        if (!requestScratch(region.width, region.height))
+        if (!imageScratch.request(region.width, region.height))
             return rendition && {rendition, refresh: false};
         if (rendersThisFrame >= RENDERS_PER_FRAME) {
             requestRepaint(this);
@@ -726,7 +754,7 @@ export class CrispEffect extends Clutter.Effect {
         });
 
         const present = this._presentPipeline(buffer, width, height);
-        const opacity = actor.get_paint_opacity() / 255 * this.fade;
+        const opacity = actor.get_paint_opacity() / 255 * this._fade;
         this._color.init_from_4f(opacity, opacity, opacity, opacity);
         present.set_color(this._color);
 
@@ -739,11 +767,12 @@ export class CrispEffect extends Clutter.Effect {
             return;
         }
 
-        // window at native size -> shared scratch -> filtered image -> screen
+        // window at native size -> scratch -> filtered image -> screen
         const image = Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, present);
         image.add_texture_rectangle(box, 0, 0, s, t);
         node.add_child(image);
         const filter = this._scratchNode({
+            scratch: imageScratch.buffer,
             region, nativeX, nativeY, reduction: 1,
             width: region.width,
             height: region.height,
@@ -772,9 +801,12 @@ export class CrispEffect extends Clutter.Effect {
         return this._present;
     }
 
-    // paints its child, the window, into the shared scratch and draws the result
-    // filtered to a box of the framebuffer below
-    _scratchNode({region, nativeX, nativeY, reduction, width, height, footprintX, footprintY, box, mipmaps = false}) {
+    // paints its child, the window, into a scratch and draws the result filtered
+    // to a box of the framebuffer below
+    _scratchNode({
+        scratch, region, nativeX, nativeY, reduction, width, height, footprintX, footprintY, box,
+        mipmaps = false,
+    }) {
         const {filter, mipmapped} = getPipelines();
         // four to eight texels per pixel keep the averaging inside a level negligible
         const level = mipmaps && mipmapped
@@ -809,7 +841,6 @@ export class CrispEffect extends Clutter.Effect {
 
         const node = Clutter.LayerNode.new_to_framebuffer(scratch.framebuffer, pipeline);
         node.add_texture_rectangle(box, 0, 0, width / scratch.width, height / scratch.height);
-        touchScratch();
         return node;
     }
 
@@ -822,6 +853,8 @@ export class CrispEffect extends Clutter.Effect {
         this._present = null;
         this._shown = null;
         this._settled = false;
+        this._fadeIn?.stop();
+        this._fadeIn = null;
         this._deviceSize = [0, 0];
 
         if (effects.size === 0 && stageSignalId) {
@@ -857,10 +890,8 @@ export function removeAllEffects() {
         entry.dispose();
     for (const buffer of spares.splice(0))
         discard(buffer);
-    discard(scratch);
-    scratch = null;
-    scratchSize = [0, 0];
-    scratchFailed = '';
+    motionScratch.drop();
+    imageScratch.drop();
 
     for (const key of Object.keys(sources))
         unschedule(key);
