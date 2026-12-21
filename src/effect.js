@@ -25,13 +25,11 @@ const RENDERS_PER_FRAME = 3;
 const LIVE_INTERVAL_MS = 100;
 const LIVE_STREAK = 3;
 const LIVE_COOLDOWN_MS = 400;
-// normal and hovered size
-const RENDITIONS_PER_WINDOW = 2;
-const KEEP_ALIVE_SECONDS = 30;
-// buffer sizes are rounded up, so previews of similar size reuse each other's
-// and mipmaps are exact averages
+// gpu memory for sharp images, four times what the previews on a 4k screen need
+const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
+const IN_USE_MS = 1000;
+// mipmaps are exact averages when the size of a buffer is a multiple of this
 const BUFFER_STEP = 64;
-const SPARE_BUFFERS = 8;
 const SCRATCH_IDLE_SECONDS = 5;
 // gives up on staying last if another effect keeps moving after this one
 const MAX_REORDERS = 3;
@@ -129,7 +127,6 @@ cogl_texel = crisp_sharpen(clamp(color, 0.0, 1.0), 0.7, center.rgb, a.rgb, b.rgb
 
 const PRESENT_DECLARATIONS = `
 uniform vec2 crisp_texel;
-uniform vec2 crisp_last;
 `;
 
 // shows the image of a settled preview one to one
@@ -137,27 +134,27 @@ const PRESENT = `
 vec2 uv = cogl_tex_coord.st;
 vec4 center = texture2D(cogl_sampler, uv);
 cogl_texel = crisp_sharpen(center, 1.0, center.rgb,
-    texture2D(cogl_sampler, vec2(uv.x, max(uv.y - crisp_texel.y, 0.0))).rgb,
-    texture2D(cogl_sampler, vec2(uv.x, min(uv.y + crisp_texel.y, crisp_last.y))).rgb,
-    texture2D(cogl_sampler, vec2(max(uv.x - crisp_texel.x, 0.0), uv.y)).rgb,
-    texture2D(cogl_sampler, vec2(min(uv.x + crisp_texel.x, crisp_last.x), uv.y)).rgb);
+    texture2D(cogl_sampler, uv - vec2(0.0, crisp_texel.y)).rgb,
+    texture2D(cogl_sampler, uv + vec2(0.0, crisp_texel.y)).rgb,
+    texture2D(cogl_sampler, uv - vec2(crisp_texel.x, 0.0)).rgb,
+    texture2D(cogl_sampler, uv + vec2(crisp_texel.x, 0.0)).rgb);
 `;
 
 const windows = new Map();
 const effects = new Set();
+// effects that show a sharp image, the one painted the longest time ago first
+const sharp = new Set();
 const settling = new Set();
 const repaintQueue = new Set();
 const arrangeQueue = new Set();
-const spares = [];
 const trash = [];
 const sources = {};
 
 let pipelines = null;
+let imageBytes = 0;
 let rendersThisFrame = 0;
 
 const nowMs = () => GLib.get_monotonic_time() / 1000;
-
-const roundUp = size => Math.ceil(size / BUFFER_STEP) * BUFFER_STEP;
 
 function coglContext() {
     return global.stage.get_context().get_backend().get_cogl_context();
@@ -242,25 +239,19 @@ function discard(buffer) {
     }));
 }
 
-// drivers keep freed memory around for a while, so constantly allocating
-// buffers fills it up, reusing them does not
-function acquireBuffer(width, height) {
-    const w = roundUp(width);
-    const h = roundUp(height);
-    let best = -1;
-    spares.forEach((b, i) => {
-        const area = b.width * b.height;
-        if (b.width >= width && b.height >= height && area <= 2 * w * h &&
-            (best < 0 || area < spares[best].width * spares[best].height))
-            best = i;
-    });
-    return best < 0 ? createBuffer(w, h) : spares.splice(best, 1)[0];
-}
-
-function releaseBuffer(buffer) {
-    spares.push(buffer);
-    for (const old of spares.splice(0, spares.length - SPARE_BUFFERS))
-        discard(old);
+// makes room for a sharp image by dropping those painted the longest time ago.
+// images painted lately stay, otherwise previews would take turns forever
+function createImageBuffer(width, height) {
+    const bytes = width * height * 4;
+    for (const effect of sharp) {
+        if (imageBytes + bytes <= MAX_IMAGE_BYTES || nowMs() - effect.paintedAt < IN_USE_MS)
+            break;
+        effect.dropImage();
+    }
+    const buffer = imageBytes + bytes <= MAX_IMAGE_BYTES ? createBuffer(width, height) : null;
+    if (buffer)
+        imageBytes += bytes;
+    return buffer;
 }
 
 // buffer that windows are painted into one after another, allocated between
@@ -296,7 +287,8 @@ class Scratch {
     }
 
     _allocate() {
-        const [width, height] = this._size.map(roundUp);
+        const [width, height] = this._size
+            .map(size => Math.ceil(size / BUFFER_STEP) * BUFFER_STEP);
         const idle = `${this._name}-idle`;
         discard(this.buffer);
         this.buffer = createBuffer(width, height);
@@ -348,6 +340,11 @@ function setUniforms(pipeline, uniforms) {
         pipeline.set_uniform_float(pipeline.get_uniform_location(name), value.length, 1, value);
 }
 
+function isSameRegion(a, b) {
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height &&
+        a.scale === b.scale;
+}
+
 // position and scale of the local origin in device pixels, for axis aligned
 // transforms only
 function project(framebuffer, width, height) {
@@ -369,21 +366,6 @@ function project(framebuffer, width, height) {
     if (!(scaleX > 0 && scaleY > 0) || Math.abs(ay - oy) > 0.01 || Math.abs(bx - ox) > 0.01)
         return null;
     return {x: ox, y: oy, scaleX, scaleY};
-}
-
-function scheduleCleanup() {
-    unschedule('cleanup');
-    schedule('cleanup', () => GLib.timeout_add_seconds(GLib.PRIORITY_LOW,
-        KEEP_ALIVE_SECONDS, () => {
-            sources.cleanup = 0;
-            for (const entry of [...windows.values()]) {
-                if (entry.users.size === 0)
-                    entry.dispose();
-            }
-            for (const buffer of spares.splice(0))
-                discard(buffer);
-            return GLib.SOURCE_REMOVE;
-        }));
 }
 
 function scheduleCooldown() {
@@ -424,6 +406,10 @@ function scheduleSettle(effect) {
     }));
 }
 
+function hasEnabledEffects(actor) {
+    return actor.has_effects() && actor.get_effects().some(effect => effect.enabled);
+}
+
 // rounded window corners reborn puts a linear filter on every preview to hide
 // the blur this extension removes, and it allocates a new buffer per frame while
 // the preview changes size, gigabytes during a slow swipe
@@ -431,12 +417,12 @@ function isRedundantFilter(effect) {
     return GObject.type_name(effect.constructor.$gtype).includes('linear_filter_effect');
 }
 
-// sharp images of a window at the exact sizes its previews are shown
-class WindowRenditions {
+// a window with previews, which only have to be updated when it changes
+class SourceWindow {
     static acquire(source, effect) {
         let entry = windows.get(source);
         if (!entry) {
-            entry = new WindowRenditions(source);
+            entry = new SourceWindow(source);
             windows.set(source, entry);
         }
         entry.users.add(effect);
@@ -446,7 +432,6 @@ class WindowRenditions {
     constructor(source) {
         this.source = source;
         this.users = new Set();
-        this.renditions = [];
         this.serial = 0;
         this.live = false;
         this.hasEffects = false;
@@ -455,7 +440,7 @@ class WindowRenditions {
 
         source.connectObject(
             'damaged', () => this.touch(),
-            'destroy', () => this.dispose(),
+            'destroy', () => this._forget(),
             this);
     }
 
@@ -465,6 +450,9 @@ class WindowRenditions {
         this.serial++;
         this._streak = now - this._damagedAt < LIVE_INTERVAL_MS ? this._streak + 1 : 0;
         this._damagedAt = now;
+        // it may have new surfaces
+        if (this.hasEffects)
+            this._allowHalfSize(this.source, false);
 
         if (!this.live && this._streak >= LIVE_STREAK) {
             this.live = true;
@@ -484,14 +472,16 @@ class WindowRenditions {
     // mutter fills it from a half size texture when a workspace thumbnail is
     // drawn first, which would blur the previews too, so that is turned off
     checkEffects() {
-        const found = [this.source, ...this.source.get_children()]
-            .flatMap(actor => actor.get_effects().filter(effect => effect.enabled));
-        if (this.hasEffects === found.length > 0)
+        let found = hasEnabledEffects(this.source);
+        for (let child = this.source.get_first_child(); child && !found;
+            child = child.get_next_sibling())
+            found = hasEnabledEffects(child);
+        if (this.hasEffects === found)
             return;
-        this.hasEffects = !this.hasEffects;
-        this._allowHalfSize(this.source, !this.hasEffects);
-        for (const effect of found)
-            effect.queue_repaint();
+        this.hasEffects = found;
+        this._allowHalfSize(this.source, !found);
+        for (const actor of [this.source, ...this.source.get_children()])
+            actor.get_effects().forEach(effect => effect.queue_repaint());
     }
 
     _allowHalfSize(actor, allowed) {
@@ -525,44 +515,18 @@ class WindowRenditions {
         };
     }
 
-    find(width, height) {
-        const index = this.renditions.findIndex(r => r.width === width && r.height === height);
-        if (index < 0)
-            return null;
-        const [rendition] = this.renditions.splice(index, 1);
-        this.renditions.unshift(rendition);
-        return rendition;
-    }
-
-    add(width, height) {
-        for (const {buffer} of this.renditions.splice(RENDITIONS_PER_WINDOW - 1))
-            releaseBuffer(buffer);
-        const buffer = acquireBuffer(width, height);
-        if (!buffer)
-            return null;
-        const rendition = {buffer, width, height, serial: -1};
-        this.renditions.unshift(rendition);
-        return rendition;
-    }
-
     release(effect) {
         this.users.delete(effect);
-        if (this.users.size > 0)
+        if (this.users.size > 0 || windows.get(this.source) !== this)
             return;
         if (this.hasEffects)
             this._allowHalfSize(this.source, true);
-        this.hasEffects = false;
-        scheduleCleanup();
+        this._forget();
     }
 
-    dispose() {
-        if (windows.get(this.source) === this)
-            windows.delete(this.source);
+    _forget() {
+        windows.delete(this.source);
         this.source.disconnectObject(this);
-        this.users.clear();
-        this.hasEffects = false;
-        for (const {buffer} of this.renditions.splice(0))
-            releaseBuffer(buffer);
     }
 }
 
@@ -582,9 +546,9 @@ export class CrispEffect extends Clutter.Effect {
     constructor() {
         super();
         this.movedAt = 0;
+        this.paintedAt = 0;
         this._window = null;
-        this._present = null;
-        this._shown = null;
+        this._image = null;
         this._deviceSize = [0, 0];
         this._settled = false;
         this._fadeIn = null;
@@ -605,7 +569,7 @@ export class CrispEffect extends Clutter.Effect {
         super.vfunc_set_actor(actor);
 
         if (actor?.source instanceof Meta.WindowActor) {
-            this._window = WindowRenditions.acquire(actor.source, this);
+            this._window = SourceWindow.acquire(actor.source, this);
             arrangeQueue.add(this);
             if (effects.size === 0) {
                 global.stage.connectObject(
@@ -637,8 +601,19 @@ export class CrispEffect extends Clutter.Effect {
     // shows the preview as if in motion until it has rested for a while
     unsettle() {
         this._settled = false;
+        this.dropImage();
         this.movedAt = nowMs();
         scheduleSettle(this);
+    }
+
+    // an image only fits a preview while it rests
+    dropImage() {
+        if (!this._image)
+            return;
+        imageBytes -= this._image.width * this._image.height * 4;
+        discard(this._image.buffer);
+        this._image = null;
+        sharp.delete(this);
     }
 
     // the preview came to rest, fade its sharp image in
@@ -688,7 +663,7 @@ export class CrispEffect extends Clutter.Effect {
         const actor = this.get_actor();
         const view = this._view(paintContext, flags, actor);
         const atRest = view && this._settled && !view.cloned && !this._window.live;
-        const image = atRest ? this._image(view) : null;
+        const image = atRest ? this._prepareImage(view) : null;
 
         if (!image || this._fade < 1) {
             node.add_child((view && this._smoothNode(actor, view)) ??
@@ -805,18 +780,15 @@ export class CrispEffect extends Clutter.Effect {
             ],
         });
         const node = this._scratchNode(buffer, pipeline, scaleX, scaleY, -left, -top);
-        node.add_texture_rectangle(new Clutter.ActorBox({
-            x1: left / scaleX,
-            y1: top / scaleY,
-            x2: (left + width) / scaleX,
-            y2: (top + height) / scaleY,
-        }), 0, 0, width / buffer.width, height / buffer.height);
+        const box = Clutter.ActorBox.new(left / scaleX, top / scaleY,
+            (left + width) / scaleX, (top + height) / scaleY);
+        node.add_texture_rectangle(box, 0, 0, width / buffer.width, height / buffer.height);
         node.add_child(Clutter.ActorNode.new(actor, -1));
         return node;
     }
 
-    // the sharp image of a settled preview and how to refresh it
-    _image({device, region, nativeX, nativeY}) {
+    // the sharp image of a settled preview and whether it has to be painted first
+    _prepareImage({device, region, nativeX, nativeY}) {
         const width = Math.max(Math.round(region.width / nativeX * device.scaleX), 1);
         const height = Math.max(Math.round(region.height / nativeY * device.scaleY), 1);
         const footprint = Math.max(region.width / width, region.height / height);
@@ -824,27 +796,38 @@ export class CrispEffect extends Clutter.Effect {
             (!getPipelines().mipmaps && footprint > MAX_FOOTPRINT))
             return null;
 
-        const entry = this._window;
-        let rendition = entry.find(width, height);
-        if (rendition?.serial === entry.serial)
-            return {rendition, refresh: false};
+        let image = this._image;
+        if (image && (image.width !== width || image.height !== height)) {
+            this.dropImage();
+            image = null;
+        }
+        const {serial} = this._window;
+        if (image) {
+            image.refresh = false;
+            if (image.serial === serial && isSameRegion(image.region, region))
+                return image;
+        }
+
+        // an outdated image is better than none until it is this preview's turn
         if (!imageScratch.request(region.width, region.height))
-            return rendition && {rendition, refresh: false};
+            return image;
         if (rendersThisFrame >= RENDERS_PER_FRAME) {
             requestRepaint(this);
-            return rendition && {rendition, refresh: false};
+            return image;
         }
-        rendition ??= entry.add(width, height);
-        if (!rendition)
-            return null;
-        rendition.serial = entry.serial;
+        if (!image) {
+            const buffer = createImageBuffer(width, height);
+            if (!buffer)
+                return null;
+            image = {buffer, width, height, pipeline: this._presentPipeline(buffer)};
+        }
         rendersThisFrame++;
-        return {rendition, refresh: true};
+        this._image = Object.assign(image, {serial, region, refresh: true});
+        return image;
     }
 
-    _addImage(node, actor, view, {rendition, refresh}) {
+    _addImage(node, actor, view, {buffer, width, height, pipeline, refresh}) {
         const {device, region, nativeX, nativeY} = view;
-        const {buffer, width, height} = rendition;
         // whole device pixels, so nothing resamples the image again
         const originX = region.x / nativeX;
         const originY = region.y / nativeY;
@@ -852,34 +835,27 @@ export class CrispEffect extends Clutter.Effect {
         const deviceY = device.y + originY * device.scaleY;
         const x = originX + (Math.round(deviceX) - deviceX) / device.scaleX;
         const y = originY + (Math.round(deviceY) - deviceY) / device.scaleY;
-        const box = new Clutter.ActorBox({
-            x1: x,
-            y1: y,
-            x2: x + width / device.scaleX,
-            y2: y + height / device.scaleY,
-        });
+        const box = Clutter.ActorBox.new(x, y,
+            x + width / device.scaleX, y + height / device.scaleY);
 
-        const present = this._presentPipeline(buffer, width, height);
         const opacity = actor.get_paint_opacity() / 255 * this._fade;
         this._color.init_from_4f(opacity, opacity, opacity, opacity);
-        present.set_color(this._color);
-
-        const s = width / buffer.width;
-        const t = height / buffer.height;
-        if (!refresh) {
-            const image = Clutter.PipelineNode.new(present);
-            image.add_texture_rectangle(box, 0, 0, s, t);
-            node.add_child(image);
-            return;
-        }
+        pipeline.set_color(this._color);
+        this.paintedAt = nowMs();
+        sharp.delete(this);
+        sharp.add(this);
 
         // window at native size -> scratch -> filtered image -> screen
-        const image = Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, present);
-        image.add_texture_rectangle(box, 0, 0, s, t);
+        const image = refresh
+            ? Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, pipeline)
+            : Clutter.PipelineNode.new(pipeline);
+        image.add_texture_rectangle(box, 0, 0, 1, 1);
         node.add_child(image);
-        const filter = this._averageNode(view, width, height);
-        image.add_child(filter);
-        filter.add_child(Clutter.ActorNode.new(actor, 255));
+        if (refresh) {
+            const filter = this._averageNode(view, width, height);
+            filter.add_child(Clutter.ActorNode.new(actor, 255));
+            image.add_child(filter);
+        }
     }
 
     _averageNode({region, nativeX, nativeY}, width, height) {
@@ -901,37 +877,31 @@ export class CrispEffect extends Clutter.Effect {
             'crisp_level': [level],
         });
         const node = this._scratchNode(buffer, pipeline, nativeX, nativeY, -region.x, -region.y);
-        node.add_texture_rectangle(new Clutter.ActorBox({x1: 0, y1: 0, x2: width, y2: height}),
+        node.add_texture_rectangle(Clutter.ActorBox.new(0, 0, width, height),
             0, 0, region.width / buffer.width, region.height / buffer.height);
         return node;
     }
 
-    _presentPipeline(buffer, width, height) {
-        this._present ??= getPipelines().present.copy();
-        if (this._shown !== buffer) {
-            this._present.set_layer_texture(0, buffer.texture);
-            this._shown = buffer;
-        }
-        const texel = [1 / buffer.width, 1 / buffer.height];
-        setUniforms(this._present, {
-            'crisp_texel': texel,
-            'crisp_last': [(width - 0.5) * texel[0], (height - 0.5) * texel[1]],
-        });
-        return this._present;
+    _presentPipeline({texture, width, height}) {
+        const pipeline = getPipelines().present.copy();
+        pipeline.set_layer_texture(0, texture);
+        setUniforms(pipeline, {'crisp_texel': [1 / width, 1 / height]});
+        return pipeline;
     }
 
     // paints its child, the window, scaled and moved into a buffer that is drawn
     // with a pipeline
     _scratchNode(buffer, pipeline, scaleX, scaleY, x, y) {
-        // cogl defers drawing, so earlier previews this frame may still have to
-        // read the scratch or a reused buffer before they are overwritten
+        // cogl defers drawing, so an earlier preview this frame may still have to
+        // read the buffer before it is overwritten
         coglContext().flush();
 
+        const {framebuffer, texture} = buffer;
         const transform = new Graphene.Matrix().init_scale(scaleX, scaleY, 1);
         transform.translate(new Graphene.Point3D({x, y, z: 0}));
-        buffer.framebuffer.set_modelview_matrix(transform);
-        pipeline.set_layer_texture(0, buffer.texture);
-        return Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, pipeline);
+        framebuffer.set_modelview_matrix(transform);
+        pipeline.set_layer_texture(0, texture);
+        return Clutter.LayerNode.new_to_framebuffer(framebuffer, pipeline);
     }
 
     _detach() {
@@ -939,10 +909,9 @@ export class CrispEffect extends Clutter.Effect {
         settling.delete(this);
         repaintQueue.delete(this);
         arrangeQueue.delete(this);
+        this.dropImage();
         this._window?.release(this);
         this._window = null;
-        this._present = null;
-        this._shown = null;
         this._settled = false;
         this._fadeIn?.stop();
         this._fadeIn = null;
@@ -973,10 +942,6 @@ export function removeAllEffects() {
     repaintQueue.clear();
     arrangeQueue.clear();
 
-    for (const entry of [...windows.values()])
-        entry.dispose();
-    for (const buffer of spares.splice(0))
-        discard(buffer);
     motionScratch.drop();
     imageScratch.drop();
 
