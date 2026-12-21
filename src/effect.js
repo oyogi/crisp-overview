@@ -14,8 +14,8 @@ export const EFFECT_NAME = 'crisp-overview';
 const MAX_TEXTURE_SIZE = 8192;
 // window pixels per screen pixel that can be averaged without mipmaps
 const MAX_FOOTPRINT = 16;
-// strength of the edge contrast added to settled previews, from 0 to 1
-const SHARPNESS = 0.7;
+// strength of the edge contrast added to previews, from 0 to 1
+const SHARPNESS = 0.6;
 // a preview is sharpened once it has kept its size for this long
 const SETTLE_MS = 60;
 const FADE_MS = 120;
@@ -49,6 +49,21 @@ vec4 crisp_fetch(sampler2D s, vec2 uv) { return textureLod(s, uv, crisp_level); 
 `;
 const FETCH_BASE = `
 vec4 crisp_fetch(sampler2D s, vec2 uv) { return texture2D(s, uv); }
+`;
+
+// adds the difference between a color and its four neighbors where there is room
+// for more contrast, which keeps small text defined without halos. previews in
+// motion and at rest share it, otherwise text would turn brighter once they stop
+const SHARPEN = `
+vec4 crisp_sharpen(vec4 color, float share, vec3 center, vec3 a, vec3 b, vec3 c, vec3 d) {
+    vec3 low = min(center, min(min(a, b), min(c, d)));
+    vec3 high = max(center, max(max(a, b), max(c, d)));
+    vec3 room = clamp(min(low, vec3(color.a) - high) / max(high, vec3(1e-4)), 0.0, 1.0);
+    vec3 weight = sqrt(room) * ${(SHARPNESS * 0.8).toFixed(2)};
+    vec3 difference = center - (a + b + c + d) / 4.0;
+    vec3 sharp = color.rgb + share * weight / (1.0 - weight) * difference;
+    return vec4(clamp(sharp, vec3(0.0), vec3(color.a)), color.a);
+}
 `;
 
 // average of the window over exactly one target pixel, which keeps the text of
@@ -93,7 +108,8 @@ vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
 // filter for previews in motion, where an average makes text flicker because
 // every size lines up differently with the pixels of the window. eight taps are
 // spread so that a line weighs the same wherever it falls on the pixel grid, the
-// center and the corners give back the contrast this costs
+// center and the corners give back the contrast this costs. single taps differ
+// more than the pixels of a settled image, so a share of that is enough
 const MOTION = `
 vec2 uv = cogl_tex_coord.st;
 vec2 unit = crisp_pixel / 8.0;
@@ -101,34 +117,30 @@ vec4 smoothed = (crisp_pair(cogl_sampler, uv, unit * vec2(1.0, 5.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(5.0, 1.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(1.0, -3.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(3.0, -1.0))) / 8.0;
-vec4 corners = (crisp_pair(cogl_sampler, uv, crisp_pixel) +
-    crisp_pair(cogl_sampler, uv, crisp_pixel * vec2(1.0, -1.0))) / 4.0;
-vec4 detail = crisp_fetch(cogl_sampler, uv) - corners;
-cogl_texel = clamp(smoothed + crisp_contrast * detail, 0.0, 1.0);
-cogl_texel.rgb = min(cogl_texel.rgb, cogl_texel.aaa);
+vec2 across = crisp_pixel * vec2(1.0, -1.0);
+vec4 center = crisp_fetch(cogl_sampler, uv);
+vec4 a = crisp_fetch(cogl_sampler, uv - crisp_pixel);
+vec4 b = crisp_fetch(cogl_sampler, uv + crisp_pixel);
+vec4 c = crisp_fetch(cogl_sampler, uv - across);
+vec4 d = crisp_fetch(cogl_sampler, uv + across);
+vec4 color = smoothed + crisp_contrast * (center - (a + b + c + d) / 4.0);
+cogl_texel = crisp_sharpen(clamp(color, 0.0, 1.0), 0.7, center.rgb, a.rgb, b.rgb, c.rgb, d.rgb);
 `;
 
 const PRESENT_DECLARATIONS = `
 uniform vec2 crisp_texel;
 uniform vec2 crisp_last;
-uniform float crisp_sharpness;
 `;
 
-// shows the image one to one and adds contrast to edges where there is room for
-// it, which keeps small text defined without halos around it
+// shows the image of a settled preview one to one
 const PRESENT = `
 vec2 uv = cogl_tex_coord.st;
 vec4 center = texture2D(cogl_sampler, uv);
-vec3 north = texture2D(cogl_sampler, vec2(uv.x, max(uv.y - crisp_texel.y, 0.0))).rgb;
-vec3 south = texture2D(cogl_sampler, vec2(uv.x, min(uv.y + crisp_texel.y, crisp_last.y))).rgb;
-vec3 west = texture2D(cogl_sampler, vec2(max(uv.x - crisp_texel.x, 0.0), uv.y)).rgb;
-vec3 east = texture2D(cogl_sampler, vec2(min(uv.x + crisp_texel.x, crisp_last.x), uv.y)).rgb;
-vec3 low = min(center.rgb, min(min(north, south), min(west, east)));
-vec3 high = max(center.rgb, max(max(north, south), max(west, east)));
-vec3 room = clamp(min(low, vec3(center.a) - high) / max(high, vec3(1e-4)), 0.0, 1.0);
-vec3 weight = -sqrt(room) * crisp_sharpness / 5.0;
-vec3 color = (center.rgb + weight * (north + south + west + east)) / (1.0 + 4.0 * weight);
-cogl_texel = vec4(clamp(color, vec3(0.0), vec3(center.a)), center.a);
+cogl_texel = crisp_sharpen(center, 1.0, center.rgb,
+    texture2D(cogl_sampler, vec2(uv.x, max(uv.y - crisp_texel.y, 0.0))).rgb,
+    texture2D(cogl_sampler, vec2(uv.x, min(uv.y + crisp_texel.y, crisp_last.y))).rgb,
+    texture2D(cogl_sampler, vec2(max(uv.x - crisp_texel.x, 0.0), uv.y)).rgb,
+    texture2D(cogl_sampler, vec2(min(uv.x + crisp_texel.x, crisp_last.x), uv.y)).rgb);
 `;
 
 const windows = new Map();
@@ -182,10 +194,10 @@ function getPipelines() {
     };
     const fetch = gles ? FETCH_BASE : FETCH_LEVEL;
     const average = [fetch + AVERAGE_DECLARATIONS, AVERAGE];
-    const motion = [fetch + MOTION_DECLARATIONS, MOTION];
+    const motion = [fetch + SHARPEN + MOTION_DECLARATIONS, MOTION];
     pipelines = {
         mipmaps: !gles,
-        present: create(NEAREST, PRESENT_DECLARATIONS, PRESENT),
+        present: create(NEAREST, SHARPEN + PRESENT_DECLARATIONS, PRESENT),
         average: [create(LINEAR, ...average), create(LINEAR_MIPMAP_NEAREST, ...average)],
         motion: [create(LINEAR, ...motion), create(LINEAR_MIPMAP_NEAREST, ...motion)],
     };
@@ -775,7 +787,7 @@ export class CrispEffect extends Clutter.Effect {
             // reading between pixels blurs more the fewer of them there are, this
             // keeps the sharpness steady while the size changes
             'crisp_contrast': [
-                (halvings > 0 ? 0.375 : 0.3) * 4 ** (painted + level) / footprint ** 2,
+                (halvings > 0 ? 0.56 : 0.45) * 4 ** (painted + level) / footprint ** 2,
             ],
         });
         const node = this._scratchNode(buffer, pipeline, scaleX, scaleY, -left, -top);
@@ -890,7 +902,6 @@ export class CrispEffect extends Clutter.Effect {
         setUniforms(this._present, {
             'crisp_texel': texel,
             'crisp_last': [(width - 0.5) * texel[0], (height - 0.5) * texel[1]],
-            'crisp_sharpness': [SHARPNESS],
         });
         return this._present;
     }
