@@ -31,6 +31,9 @@ Log out and back in, then turn on **Crisp Overview** in the Extensions app.
 
 Works with GNOME 51, Wayland and X11 windows, and any display scale.
 
+Rounded Window Corners Reborn is supported: its own overview blur workaround is
+switched off while Crisp Overview is on.
+
 ## License
 
 [GPL-2.0-or-later](LICENSE)
