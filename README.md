@@ -10,13 +10,17 @@
 ![Version 1.0](https://img.shields.io/badge/version-1.0-62a0ea)
 ![License GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-1a5fb4)
 
-<img src="media/comparison.png" width="820" alt="The same previews in GNOME 51 and with Crisp Overview. While the overview opens, fine lines stay even instead of forming patterns. At rest, small text is readable instead of blurry">
+<img src="media/comparison.png" width="820" alt="An overview with four windows. Below it, code and text from two of the previews at 4 times their size: blurry and uneven in GNOME 51, clean and readable with Crisp Overview">
+
+<img src="media/motion.gif" width="820" alt="The same lines of code while the overview opens. In GNOME 51 the letters flicker between thick and thin, with Crisp Overview they stay even">
+
+*Top: previews at rest, 4× zoom. Bottom: the overview opening in slow motion, 3× zoom.*
 
 </div>
 
 GNOME shrinks window previews with a cheap filter, so small text turns blurry and
 fine lines shimmer. Crisp Overview filters every pixel of the window on the GPU
-instead: previews stay smooth while they move, then settle into an image made for
+instead: previews stay steady while they move, then settle into an image made for
 their exact size.
 
 ## Install
