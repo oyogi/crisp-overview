@@ -24,6 +24,9 @@ const LIVE_COOLDOWN_MS = 400;
 // normal and hovered size
 const RENDITIONS_PER_WINDOW = 2;
 const KEEP_ALIVE_SECONDS = 30;
+// buffer sizes are rounded up, so previews of similar size reuse each other's
+const BUFFER_STEP = 64;
+const SPARE_BUFFERS = 8;
 const SCRATCH_IDLE_SECONDS = 5;
 // gives up on staying last if another effect keeps moving after this one
 const MAX_REORDERS = 3;
@@ -79,6 +82,7 @@ const effects = new Set();
 const settling = new Set();
 const repaintQueue = new Set();
 const reorderQueue = new Set();
+const spares = [];
 const trash = [];
 const sources = {};
 
@@ -170,6 +174,27 @@ function discard(buffer) {
     }));
 }
 
+// drivers keep freed memory around for a while, so constantly allocating
+// buffers fills it up, reusing them does not
+function acquireBuffer(width, height) {
+    const w = Math.ceil(width / BUFFER_STEP) * BUFFER_STEP;
+    const h = Math.ceil(height / BUFFER_STEP) * BUFFER_STEP;
+    let best = -1;
+    spares.forEach((b, i) => {
+        const area = b.width * b.height;
+        if (b.width >= width && b.height >= height && area <= 2 * w * h &&
+            (best < 0 || area < spares[best].width * spares[best].height))
+            best = i;
+    });
+    return best < 0 ? createBuffer(w, h) : spares.splice(best, 1)[0];
+}
+
+function releaseBuffer(buffer) {
+    spares.push(buffer);
+    for (const old of spares.splice(0, spares.length - SPARE_BUFFERS))
+        discard(old);
+}
+
 // one full resolution buffer shared by all windows, allocated between frames
 function requestScratch(width, height) {
     if (scratch && scratch.width >= width && scratch.height >= height)
@@ -249,6 +274,8 @@ function scheduleCleanup() {
                 if (entry.users.size === 0)
                     entry.dispose();
             }
+            for (const buffer of spares.splice(0))
+                discard(buffer);
             return GLib.SOURCE_REMOVE;
         }));
 }
@@ -267,12 +294,19 @@ function scheduleCooldown() {
     }));
 }
 
+// true while the overview opens, closes or follows a swipe, even when the
+// fingers rest halfway
+function inTransition(actor) {
+    const preview = actor?.get_parent()?.get_parent();
+    return preview?._overviewAdjustment?.getStateTransitionParams?.().transitioning ?? false;
+}
+
 function scheduleSettle(effect) {
     settling.add(effect);
     schedule('settle', () => GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_MS / 2, () => {
         const now = nowMs();
         for (const e of settling) {
-            if (now - e.movedAt >= SETTLE_MS) {
+            if (now - e.movedAt >= SETTLE_MS && !inTransition(e.get_actor())) {
                 settling.delete(e);
                 e.settle();
             }
@@ -282,6 +316,13 @@ function scheduleSettle(effect) {
         sources.settle = 0;
         return GLib.SOURCE_REMOVE;
     }));
+}
+
+// rounded window corners reborn puts a linear filter on every preview to hide
+// the blur this extension removes, and it allocates a new buffer per frame while
+// the preview changes size, gigabytes during a slow swipe
+function isRedundantFilter(effect) {
+    return GObject.type_name(effect.constructor.$gtype).includes('linear_filter_effect');
 }
 
 // effects added later by other extensions run inside this one, where they would
@@ -296,6 +337,7 @@ function requestReorder(effect) {
             const actor = e.get_actor();
             if (!actor)
                 continue;
+            e.silenceRedundantFilters(actor);
             actor.remove_effect(e);
             actor.add_effect_with_name(EFFECT_NAME, e);
         }
@@ -386,14 +428,14 @@ class WindowRenditions {
     }
 
     add(width, height) {
-        const buffer = createBuffer(width, height);
+        for (const {buffer} of this.renditions.splice(RENDITIONS_PER_WINDOW - 1))
+            releaseBuffer(buffer);
+        const buffer = acquireBuffer(width, height);
         if (!buffer)
             return null;
-        buffer.serial = -1;
-        this.renditions.unshift(buffer);
-        for (const old of this.renditions.splice(RENDITIONS_PER_WINDOW))
-            discard(old);
-        return buffer;
+        const rendition = {buffer, width, height, serial: -1};
+        this.renditions.unshift(rendition);
+        return rendition;
     }
 
     release(effect) {
@@ -407,8 +449,8 @@ class WindowRenditions {
             windows.delete(this.source);
         this.source.disconnectObject(this);
         this.users.clear();
-        for (const rendition of this.renditions.splice(0))
-            discard(rendition);
+        for (const {buffer} of this.renditions.splice(0))
+            releaseBuffer(buffer);
     }
 }
 
@@ -433,6 +475,7 @@ export class CrispEffect extends Clutter.Effect {
         this._seenSerial = -1;
         this._reorders = 0;
         this._snapped = false;
+        this._silenced = [];
         this._color = new Cogl.Color();
     }
 
@@ -458,6 +501,15 @@ export class CrispEffect extends Clutter.Effect {
             stageSignalId ||= global.stage.connect('before-paint', () => {
                 rendersThisFrame = 0;
             });
+        }
+    }
+
+    silenceRedundantFilters(actor) {
+        for (const effect of actor.get_effects()) {
+            if (effect !== this && effect.enabled && isRedundantFilter(effect)) {
+                effect.enabled = false;
+                this._silenced.push(effect);
+            }
         }
     }
 
@@ -599,24 +651,27 @@ export class CrispEffect extends Clutter.Effect {
 
     _paintImage(node, actor, {rendition, refresh, box}) {
         this._present ??= getPipelines().present.copy();
-        if (this._shown !== rendition) {
-            this._present.set_layer_texture(0, rendition.texture);
-            this._shown = rendition;
+        const {buffer} = rendition;
+        if (this._shown !== buffer) {
+            this._present.set_layer_texture(0, buffer.texture);
+            this._shown = buffer;
         }
+        const s = rendition.width / buffer.width;
+        const t = rendition.height / buffer.height;
         const opacity = actor.get_paint_opacity() / 255 * this.fade;
         this._color.init_from_4f(opacity, opacity, opacity, opacity);
         this._present.set_color(this._color);
 
         if (!refresh) {
             const image = Clutter.PipelineNode.new(this._present);
-            image.add_rectangle(box);
+            image.add_texture_rectangle(box, 0, 0, s, t);
             node.add_child(image);
             return;
         }
 
         // window at native size -> shared scratch -> filtered rendition -> screen
-        const image = Clutter.LayerNode.new_to_framebuffer(rendition.framebuffer, this._present);
-        image.add_rectangle(box);
+        const image = Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, this._present);
+        image.add_texture_rectangle(box, 0, 0, s, t);
         node.add_child(image);
         const filter = this._filterNode(rendition, refresh);
         image.add_child(filter);
@@ -648,10 +703,9 @@ export class CrispEffect extends Clutter.Effect {
             pipeline.set_uniform_float(pipeline.get_uniform_location(name), 2, 1, value);
         pipeline.set_uniform_1f(pipeline.get_uniform_location('crisp_level'), level);
 
-        // cogl defers drawing, so an earlier window this frame may still have to
-        // read the scratch before it is overwritten
-        if (rendersThisFrame > 1)
-            coglContext().flush();
+        // cogl defers drawing, so earlier previews this frame may still have to
+        // read the scratch or a reused buffer before they are overwritten
+        coglContext().flush();
 
         const transform = new Graphene.Matrix().init_scale(nativeX, nativeY, 1);
         transform.translate(new Graphene.Point3D({x: -region.x, y: -region.y, z: 0}));
@@ -690,6 +744,8 @@ export class CrispEffect extends Clutter.Effect {
             actor.translation_x = 0;
             actor.translation_y = 0;
         }
+        for (const effect of this._silenced)
+            effect.enabled = true;
         actor.remove_effect(this);
     }
 }
@@ -704,6 +760,8 @@ export function removeAllEffects() {
 
     for (const entry of [...windows.values()])
         entry.dispose();
+    for (const buffer of spares.splice(0))
+        discard(buffer);
     discard(scratch);
     scratch = null;
     scratchSize = [0, 0];
