@@ -590,7 +590,7 @@ export class CrispEffect extends Clutter.Effect {
         this._fadeIn = null;
         this._seenSerial = -1;
         this._reorders = 0;
-        this._snapped = false;
+        this._nudge = [0, 0];
         this._silenced = [];
         this._color = new Cogl.Color();
     }
@@ -674,15 +674,21 @@ export class CrispEffect extends Clutter.Effect {
         const offsetY = Math.round(extents.origin.y * scale) - extents.origin.y * scale;
         if (!(ratio > 0) || (Math.abs(offsetX) < 0.01 && Math.abs(offsetY) < 0.01))
             return;
-        actor.translation_x += offsetX / ratio;
-        actor.translation_y += offsetY / ratio;
-        this._snapped = true;
+        this._move(actor, offsetX / ratio, offsetY / ratio);
+    }
+
+    _move(actor, x, y) {
+        actor.translation_x += x;
+        actor.translation_y += y;
+        this._nudge[0] += x;
+        this._nudge[1] += y;
     }
 
     vfunc_paint_node(node, paintContext, flags) {
         const actor = this.get_actor();
         const view = this._view(paintContext, flags, actor);
-        const image = view && this._settled && !this._window.live ? this._image(view) : null;
+        const atRest = view && this._settled && !view.cloned && !this._window.live;
+        const image = atRest ? this._image(view) : null;
 
         if (!image || this._fade < 1) {
             node.add_child((view && this._smoothNode(actor, view)) ??
@@ -716,19 +722,10 @@ export class CrispEffect extends Clutter.Effect {
         if (!device)
             return null;
 
-        const deviceWidth = width * device.scaleX;
-        const deviceHeight = height * device.scaleY;
-        if (Math.abs(deviceWidth - this._deviceSize[0]) > 0.01 ||
-            Math.abs(deviceHeight - this._deviceSize[1]) > 0.01) {
-            this._deviceSize = [deviceWidth, deviceHeight];
-            this.unsettle();
-        }
-
-        // dirty without new damage means an effect on the window changed it
-        if (this._settled && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) &&
-            entry.serial === this._seenSerial)
-            entry.touch();
-        this._seenSerial = entry.serial;
+        // the magnifier paints previews once more at another size
+        const cloned = actor.is_in_clone_paint();
+        if (!cloned)
+            this._track(width * device.scaleX, height * device.scaleY, flags);
         entry.checkEffects();
 
         const region = entry.region();
@@ -738,6 +735,7 @@ export class CrispEffect extends Clutter.Effect {
         const nativeX = region.scale * sourceWidth / width;
         const nativeY = region.scale * sourceHeight / height;
         return {
+            cloned,
             device,
             region,
             nativeX,
@@ -745,6 +743,22 @@ export class CrispEffect extends Clutter.Effect {
             footprintX: nativeX / device.scaleX,
             footprintY: nativeY / device.scaleY,
         };
+    }
+
+    // notices when the preview changes size and when the window changed
+    _track(deviceWidth, deviceHeight, flags) {
+        if (Math.abs(deviceWidth - this._deviceSize[0]) > 0.01 ||
+            Math.abs(deviceHeight - this._deviceSize[1]) > 0.01) {
+            this._deviceSize = [deviceWidth, deviceHeight];
+            this.unsettle();
+        }
+
+        // dirty without new damage means an effect on the window changed it
+        const entry = this._window;
+        if (this._settled && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) &&
+            entry.serial === this._seenSerial)
+            entry.touch();
+        this._seenSerial = entry.serial;
     }
 
     // previews in motion and live windows are filtered straight to the screen
@@ -875,7 +889,7 @@ export class CrispEffect extends Clutter.Effect {
         const footprintY = region.height / height;
         // four to eight texels per pixel keep the averaging inside a level negligible
         const level = mipmaps
-            ? Math.max(Math.floor(Math.log2(Math.min(footprintX, footprintY) / 4)), 0)
+            ? Math.max(Math.floor(Math.log2(Math.max(footprintX, footprintY) / 4)), 0)
             : 0;
         const pipeline = average[level > 0 ? 1 : 0];
         const ratio = 2 ** -level;
@@ -943,10 +957,7 @@ export class CrispEffect extends Clutter.Effect {
         const actor = this.get_actor();
         if (!actor)
             return;
-        if (this._snapped) {
-            actor.translation_x = 0;
-            actor.translation_y = 0;
-        }
+        this._move(actor, -this._nudge[0], -this._nudge[1]);
         for (const effect of this._silenced)
             effect.enabled = true;
         actor.remove_effect(this);
