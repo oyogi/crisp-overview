@@ -12,10 +12,8 @@ import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUti
 export const EFFECT_NAME = 'crisp-overview';
 
 const MAX_TEXTURE_SIZE = 8192;
-// widest filter the shader can evaluate without mipmaps
+// window pixels per screen pixel that can be averaged without mipmaps
 const MAX_FOOTPRINT = 16;
-// moving previews larger than this share of their window look fine unfiltered
-const SMOOTH_BELOW = 0.8;
 // strength of the edge contrast added to settled previews, from 0 to 1
 const SHARPNESS = 0.7;
 // a preview is sharpened once it has kept its size for this long
@@ -23,7 +21,7 @@ const SETTLE_MS = 60;
 const FADE_MS = 120;
 // spreads the work of many previews over a few frames
 const RENDERS_PER_FRAME = 3;
-// windows damaged this often in a row are live, their previews stay stock
+// windows damaged this often in a row are live, their previews are only smoothed
 const LIVE_INTERVAL_MS = 100;
 const LIVE_STREAK = 3;
 const LIVE_COOLDOWN_MS = 400;
@@ -31,44 +29,47 @@ const LIVE_COOLDOWN_MS = 400;
 const RENDITIONS_PER_WINDOW = 2;
 const KEEP_ALIVE_SECONDS = 30;
 // buffer sizes are rounded up, so previews of similar size reuse each other's
+// and mipmaps are exact averages
 const BUFFER_STEP = 64;
 const SPARE_BUFFERS = 8;
 const SCRATCH_IDLE_SECONDS = 5;
 // gives up on staying last if another effect keeps moving after this one
 const MAX_REORDERS = 3;
 
-const DECLARATIONS = `
+const AVERAGE_DECLARATIONS = `
 uniform vec2 crisp_size;
 uniform vec2 crisp_limit;
 uniform vec2 crisp_footprint;
-uniform float crisp_level;
 `;
 
 // glsl es 1.00, used by the gles2 driver, has no textureLod in fragment shaders
 const FETCH_LEVEL = `
+uniform float crisp_level;
 vec4 crisp_fetch(sampler2D s, vec2 uv) { return textureLod(s, uv, crisp_level); }
 `;
 const FETCH_BASE = `
 vec4 crisp_fetch(sampler2D s, vec2 uv) { return texture2D(s, uv); }
 `;
 
-// exact box filter over the footprint of the target pixel, two texels per bilinear tap
-const LOOKUP = `
+// average of the window over exactly one target pixel, which keeps the text of
+// settled previews clean. every bilinear tap covers two texels
+const AVERAGE = `
 vec2 center = cogl_tex_coord.st * crisp_size;
 vec2 lo = max(center - 0.5 * crisp_footprint, vec2(0.0));
 vec2 hi = min(center + 0.5 * crisp_footprint, crisp_limit);
-vec2 start = floor(lo);
+vec2 first = floor(lo);
 vec4 sum = vec4(0.0);
-float y = start.y;
+
 for (int j = 0; j < 9; j++) {
+    float y = first.y + 2.0 * float(j);
     if (y >= hi.y)
         break;
     float wy0 = clamp(min(hi.y, y + 1.0) - max(lo.y, y), 0.0, 1.0);
     float wy1 = clamp(min(hi.y, y + 2.0) - max(lo.y, y + 1.0), 0.0, 1.0);
     float wy = wy0 + wy1;
     float ty = (y + 0.5 + wy1 / max(wy, 1e-6)) / crisp_size.y;
-    float x = start.x;
     for (int i = 0; i < 9; i++) {
+        float x = first.x + 2.0 * float(i);
         if (x >= hi.x)
             break;
         float wx0 = clamp(min(hi.x, x + 1.0) - max(lo.x, x), 0.0, 1.0);
@@ -76,11 +77,35 @@ for (int j = 0; j < 9; j++) {
         float wx = wx0 + wx1;
         float tx = (x + 0.5 + wx1 / max(wx, 1e-6)) / crisp_size.x;
         sum += (wx * wy) * crisp_fetch(cogl_sampler, vec2(tx, ty));
-        x += 2.0;
     }
-    y += 2.0;
 }
 cogl_texel = sum / (crisp_footprint.x * crisp_footprint.y);
+`;
+
+const MOTION_DECLARATIONS = `
+uniform vec2 crisp_pixel;
+uniform float crisp_contrast;
+vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
+    return crisp_fetch(s, uv - offset) + crisp_fetch(s, uv + offset);
+}
+`;
+
+// filter for previews in motion, where an average makes text flicker because
+// every size lines up differently with the pixels of the window. eight taps are
+// spread so that a line weighs the same wherever it falls on the pixel grid, the
+// center and the corners give back the contrast this costs
+const MOTION = `
+vec2 uv = cogl_tex_coord.st;
+vec2 unit = crisp_pixel / 8.0;
+vec4 smoothed = (crisp_pair(cogl_sampler, uv, unit * vec2(1.0, 5.0)) +
+    crisp_pair(cogl_sampler, uv, unit * vec2(5.0, 1.0)) +
+    crisp_pair(cogl_sampler, uv, unit * vec2(1.0, -3.0)) +
+    crisp_pair(cogl_sampler, uv, unit * vec2(3.0, -1.0))) / 8.0;
+vec4 corners = (crisp_pair(cogl_sampler, uv, crisp_pixel) +
+    crisp_pair(cogl_sampler, uv, crisp_pixel * vec2(1.0, -1.0))) / 4.0;
+vec4 detail = crisp_fetch(cogl_sampler, uv) - corners;
+cogl_texel = clamp(smoothed + crisp_contrast * detail, 0.0, 1.0);
+cogl_texel.rgb = min(cogl_texel.rgb, cogl_texel.aaa);
 `;
 
 const PRESENT_DECLARATIONS = `
@@ -120,6 +145,8 @@ let rendersThisFrame = 0;
 
 const nowMs = () => GLib.get_monotonic_time() / 1000;
 
+const roundUp = size => Math.ceil(size / BUFFER_STEP) * BUFFER_STEP;
+
 function coglContext() {
     return global.stage.get_context().get_backend().get_cogl_context();
 }
@@ -143,26 +170,24 @@ function getPipelines() {
     const gles = GObject.type_name(context.get_driver().constructor.$gtype).includes('GLES');
     const {LINEAR, NEAREST, LINEAR_MIPMAP_NEAREST} = Cogl.PipelineFilter;
 
-    const create = (filter, snippet = null) => {
+    const create = (filter, declarations, lookup) => {
+        const snippet = Cogl.Snippet.new(Cogl.SnippetHook.TEXTURE_LOOKUP, declarations, null);
+        snippet.set_replace(lookup);
         const pipeline = Cogl.Pipeline.new(context);
         pipeline.set_layer_null_texture(0);
         pipeline.set_layer_filters(0, filter, filter === NEAREST ? NEAREST : LINEAR);
         pipeline.set_layer_wrap_mode(0, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
-        if (snippet)
-            pipeline.add_layer_snippet(0, snippet);
+        pipeline.add_layer_snippet(0, snippet);
         return pipeline;
     };
-    const boxFilter = Cogl.Snippet.new(Cogl.SnippetHook.TEXTURE_LOOKUP,
-        DECLARATIONS + (gles ? FETCH_BASE : FETCH_LEVEL), null);
-    boxFilter.set_replace(LOOKUP);
-
-    const sharpen = Cogl.Snippet.new(Cogl.SnippetHook.TEXTURE_LOOKUP, PRESENT_DECLARATIONS, null);
-    sharpen.set_replace(PRESENT);
-
+    const fetch = gles ? FETCH_BASE : FETCH_LEVEL;
+    const average = [fetch + AVERAGE_DECLARATIONS, AVERAGE];
+    const motion = [fetch + MOTION_DECLARATIONS, MOTION];
     pipelines = {
-        present: create(NEAREST, sharpen),
-        filter: create(LINEAR, boxFilter),
-        mipmapped: gles ? null : create(LINEAR_MIPMAP_NEAREST, boxFilter),
+        mipmaps: !gles,
+        present: create(NEAREST, PRESENT_DECLARATIONS, PRESENT),
+        average: [create(LINEAR, ...average), create(LINEAR_MIPMAP_NEAREST, ...average)],
+        motion: [create(LINEAR, ...motion), create(LINEAR_MIPMAP_NEAREST, ...motion)],
     };
     return pipelines;
 }
@@ -208,8 +233,8 @@ function discard(buffer) {
 // drivers keep freed memory around for a while, so constantly allocating
 // buffers fills it up, reusing them does not
 function acquireBuffer(width, height) {
-    const w = Math.ceil(width / BUFFER_STEP) * BUFFER_STEP;
-    const h = Math.ceil(height / BUFFER_STEP) * BUFFER_STEP;
+    const w = roundUp(width);
+    const h = roundUp(height);
     let best = -1;
     spares.forEach((b, i) => {
         const area = b.width * b.height;
@@ -259,7 +284,7 @@ class Scratch {
     }
 
     _allocate() {
-        const [width, height] = this._size;
+        const [width, height] = this._size.map(roundUp);
         const idle = `${this._name}-idle`;
         discard(this.buffer);
         this.buffer = createBuffer(width, height);
@@ -308,7 +333,7 @@ function requestRepaint(effect) {
 
 function setUniforms(pipeline, uniforms) {
     for (const [name, value] of Object.entries(uniforms))
-        pipeline.set_uniform_float(pipeline.get_uniform_location(name), 2, 1, value);
+        pipeline.set_uniform_float(pipeline.get_uniform_location(name), value.length, 1, value);
 }
 
 // position and scale of the local origin in device pixels, for axis aligned
@@ -440,7 +465,7 @@ class WindowRenditions {
             return;
         this.live = false;
         for (const effect of this.users)
-            effect.queue_repaint();
+            effect.unsettle();
     }
 
     // effects on the window, like rounded corners, keep a full size copy of it.
@@ -597,7 +622,14 @@ export class CrispEffect extends Clutter.Effect {
         }
     }
 
-    // the preview stopped changing size, fade its sharp image in
+    // shows the preview as if in motion until it has rested for a while
+    unsettle() {
+        this._settled = false;
+        this.movedAt = nowMs();
+        scheduleSettle(this);
+    }
+
+    // the preview came to rest, fade its sharp image in
     settle() {
         const actor = this.get_actor();
         if (!actor)
@@ -638,12 +670,11 @@ export class CrispEffect extends Clutter.Effect {
     vfunc_paint_node(node, paintContext, flags) {
         const actor = this.get_actor();
         const view = this._view(paintContext, flags, actor);
-        const image = view && this._settled ? this._image(view) : null;
+        const image = view && this._settled && !this._window.live ? this._image(view) : null;
 
         if (!image || this._fade < 1) {
-            node.add_child(view && this._canSmooth(view)
-                ? this._smoothNode(actor, view)
-                : Clutter.ActorNode.new(actor, -1));
+            node.add_child((view && this._smoothNode(actor, view)) ??
+                Clutter.ActorNode.new(actor, -1));
         }
         if (image)
             this._addImage(node, actor, view, image);
@@ -678,9 +709,7 @@ export class CrispEffect extends Clutter.Effect {
         if (Math.abs(deviceWidth - this._deviceSize[0]) > 0.01 ||
             Math.abs(deviceHeight - this._deviceSize[1]) > 0.01) {
             this._deviceSize = [deviceWidth, deviceHeight];
-            this._settled = false;
-            this.movedAt = nowMs();
-            scheduleSettle(this);
+            this.unsettle();
         }
 
         // dirty without new damage means an effect on the window changed it
@@ -688,8 +717,6 @@ export class CrispEffect extends Clutter.Effect {
             entry.serial === this._seenSerial)
             entry.touch();
         this._seenSerial = entry.serial;
-        if (entry.live)
-            return null;
         entry.checkEffects();
 
         const region = entry.region();
@@ -708,33 +735,56 @@ export class CrispEffect extends Clutter.Effect {
         };
     }
 
-    // previews in motion are filtered straight to the screen every frame
-    _canSmooth({region, footprintX, footprintY}) {
-        const footprint = Math.min(footprintX, footprintY);
-        return footprint > 1 / SMOOTH_BELOW && footprint <= MAX_FOOTPRINT &&
-            motionScratch.request(region.width, region.height);
-    }
-
+    // previews in motion and live windows are filtered straight to the screen
+    // every frame
     _smoothNode(actor, {region, nativeX, nativeY, footprintX, footprintY}) {
-        // painting the window at half size is an exact average of its pixels, but
-        // effects on it are drawn without averaging
-        const reduction = Math.min(footprintX, footprintY) >= 2 && !this._window.hasEffects
-            ? 0.5
-            : 1;
-        const width = Math.ceil(region.width * reduction);
-        const height = Math.ceil(region.height * reduction);
-        const node = this._scratchNode({
-            scratch: motionScratch.buffer,
-            region, nativeX, nativeY, reduction, width, height,
-            footprintX: footprintX * reduction,
-            footprintY: footprintY * reduction,
-            box: new Clutter.ActorBox({
-                x1: region.x / nativeX,
-                y1: region.y / nativeY,
-                x2: (region.x + width / reduction) / nativeX,
-                y2: (region.y + height / reduction) / nativeY,
-            }),
+        const footprint = Math.min(footprintX, footprintY);
+        if (footprint < 1.001)
+            return null;
+        const {mipmaps, motion} = getPipelines();
+        // has the other buffer ready by the time the preview settles
+        if (!this._settled)
+            imageScratch.request(region.width, region.height);
+
+        // halved until one to two pixels are left to filter. painting the window
+        // at half size does the first step for free, unless effects on it, which
+        // are drawn without averaging, are in the way. mipmaps do the others
+        const halvings = Math.floor(Math.log2(footprint));
+        const painted = this._window.hasEffects ? 0 : Math.min(halvings, 1);
+        const level = mipmaps ? halvings - painted : 0;
+        const reduction = 2 ** -painted;
+        const scaleX = nativeX * reduction;
+        const scaleY = nativeY * reduction;
+        // the transparent border lets the edges of the window blend smoothly
+        const margin = 2 << level;
+        const left = Math.floor(region.x * reduction) - margin;
+        const top = Math.floor(region.y * reduction) - margin;
+        const width = Math.ceil((region.x + region.width) * reduction) + margin - left;
+        const height = Math.ceil((region.y + region.height) * reduction) + margin - top;
+        if (!motionScratch.request(width, height))
+            return null;
+
+        const {buffer} = motionScratch;
+        const pipeline = motion[level > 0 ? 1 : 0];
+        setUniforms(pipeline, {
+            'crisp_level': [level],
+            'crisp_pixel': [
+                footprintX * reduction / buffer.width,
+                footprintY * reduction / buffer.height,
+            ],
+            // reading between pixels blurs more the fewer of them there are, this
+            // keeps the sharpness steady while the size changes
+            'crisp_contrast': [
+                (halvings > 0 ? 0.375 : 0.3) * 4 ** (painted + level) / footprint ** 2,
+            ],
         });
+        const node = this._scratchNode(buffer, pipeline, scaleX, scaleY, -left, -top);
+        node.add_texture_rectangle(new Clutter.ActorBox({
+            x1: left / scaleX,
+            y1: top / scaleY,
+            x2: (left + width) / scaleX,
+            y2: (top + height) / scaleY,
+        }), 0, 0, width / buffer.width, height / buffer.height);
         node.add_child(Clutter.ActorNode.new(actor, -1));
         return node;
     }
@@ -745,7 +795,7 @@ export class CrispEffect extends Clutter.Effect {
         const height = Math.max(Math.round(region.height / nativeY * device.scaleY), 1);
         const footprint = Math.max(region.width / width, region.height / height);
         if (width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE ||
-            (!getPipelines().mipmapped && footprint > MAX_FOOTPRINT))
+            (!getPipelines().mipmaps && footprint > MAX_FOOTPRINT))
             return null;
 
         const entry = this._window;
@@ -801,18 +851,33 @@ export class CrispEffect extends Clutter.Effect {
         const image = Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, present);
         image.add_texture_rectangle(box, 0, 0, s, t);
         node.add_child(image);
-        const filter = this._scratchNode({
-            scratch: imageScratch.buffer,
-            region, nativeX, nativeY, reduction: 1,
-            width: region.width,
-            height: region.height,
-            footprintX: region.width / width,
-            footprintY: region.height / height,
-            box: new Clutter.ActorBox({x1: 0, y1: 0, x2: width, y2: height}),
-            mipmaps: true,
-        });
+        const filter = this._averageNode(view, width, height);
         image.add_child(filter);
         filter.add_child(Clutter.ActorNode.new(actor, 255));
+    }
+
+    _averageNode({region, nativeX, nativeY}, width, height) {
+        const {buffer} = imageScratch;
+        const {average, mipmaps} = getPipelines();
+        const footprintX = region.width / width;
+        const footprintY = region.height / height;
+        // four to eight texels per pixel keep the averaging inside a level negligible
+        const level = mipmaps
+            ? Math.max(Math.floor(Math.log2(Math.min(footprintX, footprintY) / 4)), 0)
+            : 0;
+        const pipeline = average[level > 0 ? 1 : 0];
+        const ratio = 2 ** -level;
+
+        setUniforms(pipeline, {
+            'crisp_size': [buffer.width * ratio, buffer.height * ratio],
+            'crisp_limit': [region.width * ratio, region.height * ratio],
+            'crisp_footprint': [footprintX * ratio, footprintY * ratio],
+            'crisp_level': [level],
+        });
+        const node = this._scratchNode(buffer, pipeline, nativeX, nativeY, -region.x, -region.y);
+        node.add_texture_rectangle(new Clutter.ActorBox({x1: 0, y1: 0, x2: width, y2: height}),
+            0, 0, region.width / buffer.width, region.height / buffer.height);
+        return node;
     }
 
     _presentPipeline(buffer, width, height) {
@@ -825,53 +890,23 @@ export class CrispEffect extends Clutter.Effect {
         setUniforms(this._present, {
             'crisp_texel': texel,
             'crisp_last': [(width - 0.5) * texel[0], (height - 0.5) * texel[1]],
+            'crisp_sharpness': [SHARPNESS],
         });
-        this._present.set_uniform_1f(
-            this._present.get_uniform_location('crisp_sharpness'), SHARPNESS);
         return this._present;
     }
 
-    // paints its child, the window, into a scratch and draws the result filtered
-    // to a box of the framebuffer below
-    _scratchNode({
-        scratch, region, nativeX, nativeY, reduction, width, height, footprintX, footprintY, box,
-        mipmaps = false,
-    }) {
-        const {filter, mipmapped} = getPipelines();
-        // four to eight texels per pixel keep the averaging inside a level negligible
-        const level = mipmaps && mipmapped
-            ? Math.max(Math.floor(Math.log2(Math.min(footprintX, footprintY) / 4)), 0)
-            : 0;
-        const pipeline = level > 0 ? mipmapped : filter;
-        const levelWidth = Math.max(Math.floor(scratch.width / 2 ** level), 1);
-        const levelHeight = Math.max(Math.floor(scratch.height / 2 ** level), 1);
-        const ratioX = levelWidth / scratch.width;
-        const ratioY = levelHeight / scratch.height;
-
-        pipeline.set_layer_texture(0, scratch.texture);
-        setUniforms(pipeline, {
-            'crisp_size': [levelWidth, levelHeight],
-            'crisp_limit': [width * ratioX, height * ratioY],
-            'crisp_footprint': [footprintX * ratioX, footprintY * ratioY],
-        });
-        pipeline.set_uniform_1f(pipeline.get_uniform_location('crisp_level'), level);
-
+    // paints its child, the window, scaled and moved into a buffer that is drawn
+    // with a pipeline
+    _scratchNode(buffer, pipeline, scaleX, scaleY, x, y) {
         // cogl defers drawing, so earlier previews this frame may still have to
         // read the scratch or a reused buffer before they are overwritten
         coglContext().flush();
 
-        const transform = new Graphene.Matrix().init_scale(
-            nativeX * reduction, nativeY * reduction, 1);
-        transform.translate(new Graphene.Point3D({
-            x: -region.x * reduction,
-            y: -region.y * reduction,
-            z: 0,
-        }));
-        scratch.framebuffer.set_modelview_matrix(transform);
-
-        const node = Clutter.LayerNode.new_to_framebuffer(scratch.framebuffer, pipeline);
-        node.add_texture_rectangle(box, 0, 0, width / scratch.width, height / scratch.height);
-        return node;
+        const transform = new Graphene.Matrix().init_scale(scaleX, scaleY, 1);
+        transform.translate(new Graphene.Point3D({x, y, z: 0}));
+        buffer.framebuffer.set_modelview_matrix(transform);
+        pipeline.set_layer_texture(0, buffer.texture);
+        return Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, pipeline);
     }
 
     _detach() {
