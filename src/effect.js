@@ -194,6 +194,7 @@ function getPipelines() {
     const motion = [fetch + SHARPEN + MOTION_DECLARATIONS, MOTION];
     pipelines = {
         mipmaps: !gles,
+        locations: {},
         present: create(NEAREST, SHARPEN + PRESENT_DECLARATIONS, PRESENT),
         average: [create(LINEAR, ...average), create(LINEAR_MIPMAP_NEAREST, ...average)],
         motion: [create(LINEAR, ...motion), create(LINEAR_MIPMAP_NEAREST, ...motion)],
@@ -335,9 +336,14 @@ function requestRepaint(effect) {
     }));
 }
 
+// locations are the same for all pipelines
 function setUniforms(pipeline, uniforms) {
-    for (const [name, value] of Object.entries(uniforms))
-        pipeline.set_uniform_float(pipeline.get_uniform_location(name), value.length, 1, value);
+    const {locations} = getPipelines();
+    for (const name in uniforms) {
+        const value = uniforms[name];
+        locations[name] ??= pipeline.get_uniform_location(name);
+        pipeline.set_uniform_float(locations[name], value.length, 1, value);
+    }
 }
 
 function isSameRegion(a, b) {
@@ -897,9 +903,8 @@ export class CrispEffect extends Clutter.Effect {
         coglContext().flush();
 
         const {framebuffer, texture} = buffer;
-        const transform = new Graphene.Matrix().init_scale(scaleX, scaleY, 1);
-        transform.translate(new Graphene.Point3D({x, y, z: 0}));
-        framebuffer.set_modelview_matrix(transform);
+        framebuffer.set_modelview_matrix(
+            new Graphene.Matrix().init_from_2d(scaleX, 0, 0, scaleY, x, y));
         pipeline.set_layer_texture(0, texture);
         return Clutter.LayerNode.new_to_framebuffer(framebuffer, pipeline);
     }
