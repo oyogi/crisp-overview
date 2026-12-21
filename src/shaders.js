@@ -16,11 +16,13 @@ uniform vec2 crisp_limit;
 uniform vec2 crisp_footprint;
 `;
 
-// glsl es 1.00, used by the gles2 driver, has no textureLod in fragment shaders
+// cogl may lower the level by half, which is halfway between two levels and up to
+// the driver. a quarter more stays closest to the right one with or without that
 const FETCH_LEVEL = `
 uniform float crisp_level;
-vec4 crisp_fetch(sampler2D s, vec2 uv) { return textureLod(s, uv, crisp_level); }
+vec4 crisp_fetch(sampler2D s, vec2 uv) { return textureLod(s, uv, crisp_level + 0.25); }
 `;
+// glsl es 1.00, used by the gles2 driver, has no textureLod in fragment shaders
 const FETCH_BASE = `
 vec4 crisp_fetch(sampler2D s, vec2 uv) { return texture2D(s, uv); }
 `;
