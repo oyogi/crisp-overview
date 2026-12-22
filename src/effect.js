@@ -5,7 +5,7 @@ import GObject from 'gi://GObject';
 
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
-import {createBuffer, discard, Scratch} from './buffers.js';
+import {createBuffer, discard, dropScratch} from './buffers.js';
 import {imageNode, measure, motionNode} from './painting.js';
 import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
 import {allowHalfSize, hasEffects, paintedRegion} from './windows.js';
@@ -17,11 +17,6 @@ const SETTLE_MS = 60;
 const FADE_MS = 120;
 
 const effects = new Set();
-
-// a preview can be drawn moving and sharpened in the same frame, sharing one
-// buffer would show one of them at the scale of the other
-const motionScratch = new Scratch();
-const imageScratch = new Scratch();
 
 // true while the overview opens, closes or follows a swipe, even when the
 // fingers rest halfway
@@ -84,13 +79,13 @@ export class CrispEffect extends Clutter.Effect {
             if (inTransition(actor))
                 this._unsettle();
             else
-                this._checkWindow(actor.get_source());
+                this._checkWindow();
         });
         this._fadeIn.connect('new-frame', () => {
             this._fade = this._fadeIn.get_progress();
             this.queue_repaint();
         });
-        this._checkWindow(actor.get_source());
+        this._checkWindow();
     }
 
     _detach() {
@@ -102,8 +97,7 @@ export class CrispEffect extends Clutter.Effect {
 
         // the overview is closed
         global.stage.disconnectObject(effects);
-        motionScratch.drop();
-        imageScratch.drop();
+        dropScratch();
         for (const source of global.get_window_actors())
             allowHalfSize(source, true);
     }
@@ -124,7 +118,10 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     // effects on the window, which can get new surfaces as well
-    _checkWindow(source) {
+    _checkWindow() {
+        const source = this.get_actor().get_source();
+        if (!source)
+            return;
         const found = hasEffects(source);
         allowHalfSize(source, !found);
         if (found !== this._windowEffects) {
@@ -148,29 +145,36 @@ export class CrispEffect extends Clutter.Effect {
 
     vfunc_paint_node(node, paintContext, flags) {
         const actor = this.get_actor();
+        const source = actor.get_source();
         const monitorScale = Math.max(
             ...actor.peek_stage_views().map(view => view.get_scale()));
         if (!this._region || flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) {
-            this._region = paintedRegion(
-                actor.get_source(), this._windowEffects, monitorScale);
+            this._region = source &&
+                paintedRegion(source, this._windowEffects, monitorScale);
             this._stale = true;
         }
         const view = this._otherEffects
             ? null
             : measure(actor, paintContext.get_framebuffer(), this._region);
-        const image = view ? this._settledNode(actor, view, monitorScale) : null;
+        const image = view && this._prepareImage(actor, view, monitorScale)
+            ? imageNode(actor, view, this._image, this._stale, this._fade)
+            : null;
 
         if (!image || this._fade < 1) {
-            node.add_child((view &&
-                motionNode(actor, view, motionScratch, this._windowEffects)) ??
+            // both looks share one buffer. a window that is painted into it for
+            // both in one frame has to be painted at the same size
+            const native = this._windowEffects || (image !== null && this._stale);
+            node.add_child((view && motionNode(actor, view, native)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
-        if (image)
+        if (image) {
             node.add_child(image);
+            this._stale = false;
+        }
     }
 
-    // the sharp image, or null until the preview has rested
-    _settledNode(actor, view, monitorScale) {
+    // whether the preview has rested and there is a buffer for its sharp image
+    _prepareImage(actor, view, monitorScale) {
         // screenshots, the magnifier and less sharp monitors paint the preview
         // at other sizes, which do not count
         const size = actor.get_transformed_size().map(length => length * monitorScale);
@@ -181,7 +185,7 @@ export class CrispEffect extends Clutter.Effect {
         const {region, footprintX, footprintY} = view;
         if (this._fade === 0 || !isSameSize(size, view.size, 0.1) ||
             Math.max(footprintX, footprintY) > MAX_FOOTPRINT)
-            return null;
+            return false;
 
         const width = Math.max(Math.round(region.width / footprintX), 1);
         const height = Math.max(Math.round(region.height / footprintY), 1);
@@ -190,11 +194,7 @@ export class CrispEffect extends Clutter.Effect {
             this._image = createBuffer(width, height);
             this._stale = true;
         }
-        const node = this._image && imageNode(actor, view, this._image,
-            this._stale ? imageScratch : null, this._fade);
-        if (node)
-            this._stale = false;
-        return node;
+        return this._image !== null;
     }
 
     // puts the preview back as it was found

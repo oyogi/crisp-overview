@@ -4,7 +4,15 @@ import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
 import Graphene from 'gi://Graphene';
 
+import {getScratch} from './buffers.js';
 import {getPipelines, setUniforms} from './shaders.js';
+
+// contrast added to a preview at rest. in motion it also has to make up for
+// reading between pixels, which blurs small differences, more so if the window
+// was halved. together these keep text equally strong at every size
+const REST_CONTRAST = 0.3;
+const MOTION_CONTRAST = 0.4;
+const HALVED_CONTRAST = 0.62;
 
 // position and scale of the local origin in device pixels, for axis aligned
 // transforms only
@@ -33,13 +41,15 @@ function project(framebuffer, width, height) {
 export function measure(actor, framebuffer, region) {
     const [width, height] = actor.get_size();
     const device = project(framebuffer, width, height);
-    if (!device || !(region.width > 0 && region.height > 0))
+    if (!device || !(region?.width > 0 && region.height > 0))
         return null;
 
     // pixels of the window per local unit and per pixel on the screen
     const [sourceWidth, sourceHeight] = actor.get_source().get_size();
     const nativeX = region.scaleX * sourceWidth / width;
     const nativeY = region.scaleY * sourceHeight / height;
+    const footprintX = nativeX / device.scaleX;
+    const footprintY = nativeY / device.scaleY;
     return {
         framebuffer,
         device,
@@ -47,19 +57,42 @@ export function measure(actor, framebuffer, region) {
         size: [width * device.scaleX, height * device.scaleY],
         nativeX,
         nativeY,
-        footprintX: nativeX / device.scaleX,
-        footprintY: nativeY / device.scaleY,
+        footprintX,
+        footprintY,
+        halvings: Math.max(Math.floor(Math.log2(Math.min(footprintX, footprintY))), 0),
     };
 }
 
-// paints a window, scaled and moved, into a buffer that is drawn with a pipeline
-function windowNode(actor, opacity, {framebuffer, texture}, pipeline, scaleX, scaleY, x, y) {
+// makes room for a window in the scratch buffer, halved by painting it smaller or
+// not, with a transparent border that lets its edges blend smoothly
+function placeWindow({framebuffer, region, nativeX, nativeY, halvings}, painted) {
+    const reduction = 2 ** -painted;
+    const border = 2 << (halvings - painted);
+    const left = Math.floor(region.x * reduction) - border;
+    const top = Math.floor(region.y * reduction) - border;
+    const width = Math.ceil((region.x + region.width) * reduction) + border - left;
+    const height = Math.ceil((region.y + region.height) * reduction) + border - top;
+    const buffer = getScratch(width, height, framebuffer);
+    return buffer && {
+        buffer,
+        left,
+        top,
+        width,
+        height,
+        scaleX: nativeX * reduction,
+        scaleY: nativeY * reduction,
+    };
+}
+
+// paints a window into the scratch buffer, which is then drawn with a pipeline
+function windowNode(actor, opacity, {buffer, left, top, scaleX, scaleY}, pipeline) {
+    const {framebuffer, texture} = buffer;
     // cogl defers drawing, so an earlier preview this frame may still have to
     // read the buffer before it is overwritten
     framebuffer.get_context().flush();
 
     framebuffer.set_modelview_matrix(
-        new Graphene.Matrix().init_from_2d(scaleX, 0, 0, scaleY, x, y));
+        new Graphene.Matrix().init_from_2d(scaleX, 0, 0, scaleY, -left, -top));
     pipeline.set_layer_texture(0, texture);
     const node = Clutter.LayerNode.new_to_framebuffer(framebuffer, pipeline);
     node.add_child(Clutter.ActorNode.new(actor, opacity));
@@ -68,58 +101,47 @@ function windowNode(actor, opacity, {framebuffer, texture}, pipeline, scaleX, sc
 
 // filters a window straight to the screen, for previews in motion. returns null
 // when it has to be drawn as usual
-export function motionNode(actor, view, scratch, windowEffects) {
-    const {region, nativeX, nativeY, footprintX, footprintY} = view;
+export function motionNode(actor, view, native) {
+    const {footprintX, footprintY, halvings} = view;
     const footprint = Math.min(footprintX, footprintY);
     if (footprint < 1.001)
         return null;
 
-    // halved until one to two pixels are left to filter. painting the window
-    // at half size does the first step for free, unless effects on it, which
-    // are drawn without averaging, are in the way. mipmaps do the others
-    const halvings = Math.floor(Math.log2(footprint));
-    const painted = windowEffects ? 0 : Math.min(halvings, 1);
-    const level = halvings - painted;
-    const reduction = 2 ** -painted;
-    const scaleX = nativeX * reduction;
-    const scaleY = nativeY * reduction;
-    // the transparent border lets the edges of the window blend smoothly
-    const margin = 2 << level;
-    const left = Math.floor(region.x * reduction) - margin;
-    const top = Math.floor(region.y * reduction) - margin;
-    const width = Math.ceil((region.x + region.width) * reduction) + margin - left;
-    const height = Math.ceil((region.y + region.height) * reduction) + margin - top;
-    const buffer = scratch.fit(width, height, view.framebuffer);
-    if (!buffer)
+    // halved until one to two pixels are left to filter. painting the window at
+    // half size does the first step for free, mipmaps do the others
+    const painted = native ? 0 : Math.min(halvings, 1);
+    const area = placeWindow(view, painted);
+    if (!area)
         return null;
-
+    const {buffer, left, top, width, height, scaleX, scaleY} = area;
     const {motion, motionMipmaps} = getPipelines();
-    const pipeline = level > 0 ? motionMipmaps : motion;
+    const pipeline = halvings > painted ? motionMipmaps : motion;
     setUniforms(pipeline, {
         'crisp_pixel': [
-            footprintX * reduction / buffer.width,
-            footprintY * reduction / buffer.height,
+            footprintX * 2 ** -painted / buffer.width,
+            footprintY * 2 ** -painted / buffer.height,
         ],
-        // reading between pixels blurs more the fewer of them there are, this
-        // keeps the sharpness steady while the size changes
+        // reading between pixels blurs more the fewer of them there are
         'crisp_contrast': [
-            (halvings > 0 ? 0.62 : 0.4) * 2 ** halvings / footprint,
+            (halvings > 0 ? HALVED_CONTRAST : MOTION_CONTRAST) *
+                2 ** halvings / footprint,
         ],
     });
-    const node = windowNode(actor, -1, buffer, pipeline, scaleX, scaleY, -left, -top);
-    const box = Clutter.ActorBox.new(left / scaleX, top / scaleY,
-        (left + width) / scaleX, (top + height) / scaleY);
-    node.add_texture_rectangle(box, 0, 0, width / buffer.width, height / buffer.height);
+    const node = windowNode(actor, -1, area, pipeline);
+    node.add_texture_rectangle(
+        Clutter.ActorBox.new(left / scaleX, top / scaleY,
+            (left + width) / scaleX, (top + height) / scaleY),
+        0, 0, width / buffer.width, height / buffer.height);
     return node;
 }
 
-// shows the image of a settled preview. with a scratch buffer the window is first
-// averaged into the image again. returns null when there is no memory for that
-export function imageNode(actor, view, image, scratch, fade) {
+// shows the image of a settled preview, averaging the window into it again if it
+// is stale. returns null when the window is too large for that
+export function imageNode(actor, view, image, stale, fade) {
     const {device, region, nativeX, nativeY} = view;
     const {texture, framebuffer, width, height} = image;
-    const buffer = scratch?.fit(region.width, region.height, view.framebuffer);
-    if (buffer === null)
+    const average = stale ? averageNode(actor, view, image) : null;
+    if (stale && !average)
         return null;
 
     // whole device pixels, so nothing resamples the image again
@@ -138,31 +160,36 @@ export function imageNode(actor, view, image, scratch, fade) {
     present.set_layer_texture(0, texture);
     setUniforms(present, {
         'crisp_pixel': [1 / width, 1 / height],
-        'crisp_contrast': [0.3],
+        'crisp_contrast': [REST_CONTRAST],
     });
 
-    // window at native size -> scratch -> averaged image -> screen
-    const node = buffer
+    const node = average
         ? Clutter.LayerNode.new_to_framebuffer(framebuffer, present)
         : Clutter.PipelineNode.new(present);
     node.add_texture_rectangle(
         Clutter.ActorBox.new(x, y, x + width / device.scaleX, y + height / device.scaleY),
         0, 0, 1, 1);
-    if (buffer)
-        node.add_child(averageNode(actor, view, image, buffer));
+    if (average)
+        node.add_child(average);
     return node;
 }
 
-function averageNode(actor, {region, nativeX, nativeY}, {width, height}, buffer) {
+function averageNode(actor, view, {width, height}) {
+    const {region} = view;
+    const area = placeWindow(view, 0);
+    if (!area)
+        return null;
+    const {buffer} = area;
     const {average} = getPipelines();
     setUniforms(average, {
         'crisp_size': [buffer.width, buffer.height],
-        'crisp_limit': [region.width, region.height],
         'crisp_footprint': [region.width / width, region.height / height],
     });
-    const node = windowNode(actor, 255, buffer, average, nativeX, nativeY,
-        -region.x, -region.y);
+    const node = windowNode(actor, 255, area, average);
+    const x = region.x - area.left;
+    const y = region.y - area.top;
     node.add_texture_rectangle(Clutter.ActorBox.new(0, 0, width, height),
-        0, 0, region.width / buffer.width, region.height / buffer.height);
+        x / buffer.width, y / buffer.height,
+        (x + region.width) / buffer.width, (y + region.height) / buffer.height);
     return node;
 }

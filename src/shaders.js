@@ -11,13 +11,12 @@ export const MAX_FOOTPRINT = 16;
 // settled previews clean. every bilinear tap covers two texels
 const AVERAGE_DECLARATIONS = `
 uniform vec2 crisp_size;
-uniform vec2 crisp_limit;
 uniform vec2 crisp_footprint;
 `;
 const AVERAGE = `
 vec2 center = cogl_tex_coord.st * crisp_size;
-vec2 lo = max(center - 0.5 * crisp_footprint, vec2(0.0));
-vec2 hi = min(center + 0.5 * crisp_footprint, crisp_limit);
+vec2 lo = center - 0.5 * crisp_footprint;
+vec2 hi = center + 0.5 * crisp_footprint;
 vec2 first = floor(lo);
 vec4 sum = vec4(0.0);
 
