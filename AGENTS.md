@@ -1,8 +1,8 @@
 # Rules for AI tools
 
-Crisp Overview is developed with AI tools and meant for extensions.gnome.org (EGO), where
+Crisp Overview can be developed with the help of AI tools and is meant for extensions.gnome.org (EGO), where
 volunteers review the code before it is published. Every change has to follow the rules of
-the official guide. This is a summary, as of GNOME 51 and 2026-12-22. If the guide says
+the official guide, this can be used to review the repository too. This is a summary, as of GNOME 51 and 2026-12-22. If the guide says
 something else by now, follow the guide:
 
 - [Review guidelines](https://gjs.guide/extensions/review-guidelines/review-guidelines.html)
@@ -27,13 +27,11 @@ functions that do not exist or comments that read like prompts.
   ```
 
   Only the author removes it, by hand, after reading the file. EGO flags uploads that
-  still have it. Files that are older than these rules never had it.
+  still have it.
 - Make sure that a function exists before you call it. Look it up in the
   [API documentation](https://gjs-docs.gnome.org) or in the source code of GNOME Shell
   and Mutter for the supported version.
-- Explain what you changed and why, so that the author can answer a reviewer.
-- Leave the upload to the author. It is a promise to maintain the extension, so the
-  guide asks people who cannot read and debug its JavaScript to keep it for personal use.
+- Leave the upload to the author.
 
 ## Life cycle
 
@@ -97,5 +95,3 @@ functions that do not exist or comments that read like prompts.
    never in the one in use, where a crash closes every open app. This starts one, with
    `mutter-devkit` installed: `dbus-run-session gnome-shell --devkit --wayland`. It shares
    files and settings with the real session. Stop it when you are done.
-5. Commit and push only when the author asks, with
-   [Conventional Commits](https://www.conventionalcommits.org) such as `fix(effect): …`.
