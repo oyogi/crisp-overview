@@ -1,27 +1,24 @@
----
-name: gnome-extension-guidelines
-description: What the official GNOME extensions guide (gjs.guide) and the reviewers of extensions.gnome.org (EGO) ask of this GNOME Shell extension, including the rules for code written with AI. Use before writing, changing or reviewing anything in src/ or metadata.json, and before packaging, releasing, uploading or adding support for a GNOME version, even if nobody mentions the guide.
----
+# Rules for AI tools
 
-# GNOME extension guidelines
-
-Crisp Overview is meant for extensions.gnome.org (EGO), where volunteers review the code
-before it is published. This is what they look for, as of GNOME 51 and 2026-12-22. If
-the guide says something else by now, follow the guide:
+Crisp Overview is developed with AI tools and meant for extensions.gnome.org (EGO), where
+volunteers review the code before it is published. Every change has to follow the rules of
+the official guide. This is a summary, as of GNOME 51 and 2026-12-22. If the guide says
+something else by now, follow the guide:
 
 - [Review guidelines](https://gjs.guide/extensions/review-guidelines/review-guidelines.html)
-- [Best practices](https://gjs.guide/extensions/review-guidelines/best-practices.html)
+- [Best practices](https://gjs.guide/extensions/review-guidelines/best-practices.html),
+  written for AI models as well
 - [Changes in GNOME 51](https://gjs.guide/extensions/upgrading/gnome-shell-51.html), with
   a page like it for every version
 
-## Code written with AI
+## What the guide says about AI
 
-The guide says that extensions must not be AI-generated. AI may help an author who can
-explain the resulting code, but EGO rejects code that looks generated: more than needed,
-in mixed styles, with functions that do not exist or comments that read like prompts.
+Extensions must not be AI-generated. AI may help an author who can explain the resulting
+code, but EGO rejects code that looks generated: more than needed, in mixed styles, with
+functions that do not exist or comments that read like prompts.
 
-- Put the notice that the guide asks of AI models into every file you create in `src/`,
-  below the license line:
+- Put the notice that the guide asks of AI models into every new file in `src/`, below the
+  license line:
 
   ```js
   // Generated with AI for personal use.
@@ -30,7 +27,7 @@ in mixed styles, with functions that do not exist or comments that read like pro
   ```
 
   Only the author removes it, by hand, after reading the file. EGO flags uploads that
-  still have it.
+  still have it. Files that are older than these rules never had it.
 - Make sure that a function exists before you call it. Look it up in the
   [API documentation](https://gjs-docs.gnome.org) or in the source code of GNOME Shell
   and Mutter for the supported version.
@@ -60,8 +57,8 @@ in mixed styles, with functions that do not exist or comments that read like pro
 - Use `constructor()` instead of `_init()`.
 - Keep `extension.js` small, give every module one job, and share code instead of copying
   it.
-- Keep the code readable, never minified. Comments give reasons, they do not retell the
-  code. Lines have at most 200 characters.
+- Keep the code readable, never minified. Lines have at most 200 characters.
+- Comments are few and in lowercase. They give reasons, they do not retell the code.
 - Log only errors and important messages.
 - A call to `run_dispose()` needs a comment on the real situation that requires it, as in
   `src/buffers.js`.
@@ -96,7 +93,9 @@ in mixed styles, with functions that do not exist or comments that read like pro
    findings are known: `EGO-X-003` about `run_dispose()`, which has to stay because
    graphics memory fills up without it, and `EGO-M-004`, because Shexli 0.2.1 does not
    know GNOME 51 yet.
-4. The checks in [CONTRIBUTING.md](../../../CONTRIBUTING.md) pass, first in a nested
-   session (`dbus-run-session gnome-shell --devkit --wayland`, which needs
-   `mutter-devkit`). It shares files and settings with the real session, but a crash
-   there does not close every open app.
+4. The checks in [CONTRIBUTING.md](CONTRIBUTING.md) pass. Try changes in a nested session,
+   never in the one in use, where a crash closes every open app. This starts one, with
+   `mutter-devkit` installed: `dbus-run-session gnome-shell --devkit --wayland`. It shares
+   files and settings with the real session. Stop it when you are done.
+5. Commit and push only when the author asks, with
+   [Conventional Commits](https://www.conventionalcommits.org) such as `fix(effect): …`.

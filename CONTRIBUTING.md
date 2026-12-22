@@ -34,4 +34,6 @@ once per session. `journalctl -f -o cat /usr/bin/gnome-shell` shows its errors.
   Text should stay readable, never flash, and keep its tone when it stops moving.
 - Repeat with a second monitor, fractional scaling, HDR or Rounded Window Corners
   Reborn if you use them.
+- Follow [AGENTS.md](AGENTS.md), a summary of the GNOME extensions guide. It is written for
+  AI tools, but holds for everyone.
 - Use [Conventional Commits](https://www.conventionalcommits.org), such as `fix(effect): …`.
