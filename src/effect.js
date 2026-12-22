@@ -6,7 +6,7 @@ import GObject from 'gi://GObject';
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
 import {createBuffer, discard, dropScratch} from './buffers.js';
-import {imageNode, measure, motionNode} from './painting.js';
+import {averageNode, imageNode, measure, motionNode} from './painting.js';
 import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
 import {allowHalfSize, hasEffects, paintedRegion} from './windows.js';
 
@@ -171,21 +171,26 @@ export class CrispEffect extends Clutter.Effect {
         const view = this._otherEffects
             ? null
             : measure(actor, paintContext.get_framebuffer(), this._region);
-        const image = view && this._prepareImage(actor, view, monitorScale)
-            ? imageNode(actor, view, this._image, this._stale, this._fade)
+        const rested = view !== null && this._prepareImage(actor, view, monitorScale);
+        // comes first, as windows may blur what is on the screen behind them
+        const average = rested && this._stale
+            ? averageNode(actor, view, this._image)
             : null;
+        if (average) {
+            node.add_child(average);
+            this._stale = false;
+        }
 
-        if (!image || this._fade < 1) {
+        const settled = rested && !this._stale;
+        if (!settled || this._fade < 1) {
             // both looks share one buffer. a window that is painted into it for
             // both in one frame has to be painted at the same size
-            const native = this._windowEffects || (image !== null && this._stale);
+            const native = this._windowEffects || average !== null;
             node.add_child((view && motionNode(actor, view, native)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
-        if (image) {
-            node.add_child(image);
-            this._stale = false;
-        }
+        if (settled)
+            node.add_child(imageNode(actor, view, this._image, this._fade));
     }
 
     // whether the preview has rested and there is a buffer for its sharp image
