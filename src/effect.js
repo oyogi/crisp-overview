@@ -7,7 +7,7 @@ import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUti
 
 import {createBuffer, discard, dropScratch} from './buffers.js';
 import {imageNode, measure, motionNode} from './painting.js';
-import {dropPipelines, getPipelines, MAX_FOOTPRINT} from './shaders.js';
+import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
 import {allowHalfSize, hasEffects, paintedRegion} from './windows.js';
 
 export const EFFECT_NAME = 'crisp-overview';
@@ -51,8 +51,11 @@ export class CrispEffect extends Clutter.Effect {
     _fadeIn = null;
     _filter = null;
     _otherEffects = false;
-    // effects on the window, and whether their copy of it is out of date
-    windowEffects = false;
+    // effects on the window keep a copy of it, which CopyEffect renews by painting
+    // this second clone. painting the preview itself out of turn can crash, clutter
+    // may still point at an effect that was removed from it
+    _windowEffects = false;
+    clone = null;
     copyStale = false;
 
     vfunc_set_actor(actor) {
@@ -126,12 +129,17 @@ export class CrispEffect extends Clutter.Effect {
 
     // effects on the window, which can get new surfaces as well
     _checkWindow() {
-        const source = this.get_actor().get_source();
+        const actor = this.get_actor();
+        const source = actor.get_source();
         if (!source)
             return;
-        this.windowEffects = hasEffects(source);
-        allowHalfSize(source, !this.windowEffects);
-        if (this.windowEffects) {
+        this._windowEffects = hasEffects(source);
+        allowHalfSize(source, !this._windowEffects);
+        if (this._windowEffects) {
+            if (!this.clone) {
+                this.clone = new Clutter.Clone({source, visible: false});
+                actor.add_child(this.clone);
+            }
             source.get_first_child()?.queue_redraw();
             this.copyStale = true;
         }
@@ -157,7 +165,7 @@ export class CrispEffect extends Clutter.Effect {
             ...actor.peek_stage_views().map(view => view.get_scale()));
         if (!this._region || flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) {
             this._region = source &&
-                paintedRegion(source, this.windowEffects, monitorScale);
+                paintedRegion(source, this._windowEffects, monitorScale);
             this._stale = true;
         }
         const view = this._otherEffects
@@ -170,7 +178,7 @@ export class CrispEffect extends Clutter.Effect {
         if (!image || this._fade < 1) {
             // both looks share one buffer. a window that is painted into it for
             // both in one frame has to be painted at the same size
-            const native = this.windowEffects || (image !== null && this._stale);
+            const native = this._windowEffects || (image !== null && this._stale);
             node.add_child((view && motionNode(actor, view, native)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
@@ -208,6 +216,7 @@ export class CrispEffect extends Clutter.Effect {
     restore() {
         if (this._filter)
             this._filter.enabled = true;
+        this.clone?.destroy();
         this.get_actor().remove_effect(this);
     }
 }
@@ -221,25 +230,23 @@ export function removeAllEffects() {
 // effects on a window, like rounded corners, copy it when it changes. if a small
 // workspace thumbnail is painted first, mutter gives them half size textures, and
 // the preview would show that blurry copy. this effect goes on the whole overview
-// and paints changed windows before anything else, where nobody sees them
+// and paints changed windows before anything else, clipped to nothing
 export class CopyEffect extends Clutter.Effect {
     static {
         GObject.registerClass(this);
     }
 
-    _buffer = createBuffer(1, 1);
-
     vfunc_paint_node(node) {
-        const stale = [...effects].filter(effect => effect.windowEffects && effect.copyStale);
-        if (stale.length > 0) {
-            const hidden = Clutter.LayerNode.new_to_framebuffer(
-                this._buffer.framebuffer, getPipelines().present);
-            for (const effect of stale) {
-                hidden.add_child(Clutter.ActorNode.new(effect.get_actor(), 255));
+        const hidden = Clutter.ClipNode.new();
+        hidden.add_rectangle(new Clutter.ActorBox());
+        for (const effect of effects) {
+            // mutter crashes on some windows if their clone is not on the stage
+            if (effect.copyStale && effect.clone?.get_stage()) {
+                hidden.add_child(Clutter.ActorNode.new(effect.clone, 255));
                 effect.copyStale = false;
             }
-            node.add_child(hidden);
         }
+        node.add_child(hidden);
         node.add_child(Clutter.ActorNode.new(this.get_actor(), -1));
     }
 }
