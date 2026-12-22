@@ -3,7 +3,7 @@
 import Cogl from 'gi://Cogl';
 import GObject from 'gi://GObject';
 
-import {coglContext} from './utils.js';
+import {coglContext} from './buffers.js';
 
 // window pixels per screen pixel that can be averaged without mipmaps
 export const MAX_FOOTPRINT = 16;

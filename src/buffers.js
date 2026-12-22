@@ -2,16 +2,17 @@
 
 import Cogl from 'gi://Cogl';
 
-import {coglContext, nowMs, runEvery, runIdle} from './utils.js';
-
-export const MAX_TEXTURE_SIZE = 8192;
+const MAX_SIZE = 8192;
 // mipmaps are exact averages when the size of a buffer is a multiple of this
-const BUFFER_STEP = 64;
-const SCRATCH_IDLE_MS = 5000;
+const STEP = 64;
 
-const trash = [];
+export function coglContext() {
+    return global.stage.get_context().get_backend().get_cogl_context();
+}
 
 export function createBuffer(width, height) {
+    if (width > MAX_SIZE || height > MAX_SIZE)
+        return null;
     const texture = Cogl.Texture2D.new_with_size(coglContext(), width, height);
     const framebuffer = Cogl.Offscreen.new_with_texture(texture);
     try {
@@ -23,81 +24,38 @@ export function createBuffer(width, height) {
     return {texture, framebuffer, width, height};
 }
 
-export function emptyTrash() {
-    if (trash.length === 0)
-        return;
-    coglContext().flush();
-    // each buffer holds megabytes of gpu memory that the garbage collector does
-    // not see, waiting for it to free them ran systems out of memory after
-    // opening the overview a few dozen times
-    for (const {framebuffer, texture} of trash.splice(0)) {
-        framebuffer.run_dispose();
-        texture.run_dispose();
-    }
-}
-
-// returns gpu memory once the frame using the buffer is submitted, instead of
-// whenever the garbage collector runs
+// each buffer holds megabytes of gpu memory that the garbage collector does not
+// see, waiting for it to free them ran systems out of memory after opening the
+// overview a few dozen times
 export function discard(buffer) {
     if (!buffer)
         return;
-    trash.push(buffer);
-    runIdle('trash', emptyTrash);
+    coglContext().flush();
+    buffer.framebuffer.run_dispose();
+    buffer.texture.run_dispose();
 }
 
-// buffer that windows are painted into one after another, allocated between
-// frames and freed once unused
+// buffer that windows are painted into one after another
 export class Scratch {
-    constructor(name, onReady) {
-        this._name = name;
-        this._onReady = onReady;
-        this._size = [0, 0];
-        this._limit = Infinity;
-        this._usedAt = 0;
-        this.buffer = null;
-    }
+    _buffer = null;
 
-    // whether a window of this size can be painted now
-    request(width, height) {
-        const {buffer} = this;
-        if (buffer && buffer.width >= width && buffer.height >= height) {
-            this._usedAt = nowMs();
-            return true;
-        }
-        const w = Math.max(this._size[0], width);
-        const h = Math.max(this._size[1], height);
-        if (w > MAX_TEXTURE_SIZE || h > MAX_TEXTURE_SIZE || w * h >= this._limit)
-            return false;
-
-        this._size = [w, h];
-        runIdle(this._name, () => this._allocate());
-        return false;
-    }
-
-    _allocate() {
-        const [width, height] = this._size
-            .map(size => Math.ceil(size / BUFFER_STEP) * BUFFER_STEP);
-        discard(this.buffer);
-        this.buffer = createBuffer(width, height);
-        this._usedAt = nowMs();
-        if (!this.buffer) {
-            this._limit = this._size[0] * this._size[1];
-            this._size = [0, 0];
-        }
-
-        runEvery(`${this._name}-idle`, SCRATCH_IDLE_MS, () => {
-            const used = nowMs() - this._usedAt < SCRATCH_IDLE_MS;
-            if (!used)
-                this.drop();
-            return used;
-        });
-        this._onReady();
+    // a buffer with room for a window, or null. it starts as large as the
+    // monitor, so that it rarely has to grow
+    fit(width, height, monitor) {
+        const old = this._buffer;
+        if (old?.width >= width && old.height >= height)
+            return old;
+        const [w, h] = [
+            Math.max(width, old?.width ?? monitor.get_width() + 1),
+            Math.max(height, old?.height ?? monitor.get_height() + 1),
+        ].map(size => Math.ceil(size / STEP) * STEP);
+        this.drop();
+        this._buffer = createBuffer(w, h);
+        return this._buffer;
     }
 
     drop() {
-        discard(this.buffer);
-        this.buffer = null;
-        this._size = [0, 0];
-        this._limit = Infinity;
+        discard(this._buffer);
+        this._buffer = null;
     }
 }
