@@ -16,9 +16,22 @@ export function allowHalfSize(actor, allowed) {
         allowHalfSize(child, allowed);
 }
 
+// pixels per local unit at which nothing resamples a window. with fractional
+// scaling clutter rounds the scale up, but most windows are not that large
+function bufferScale(source, windowEffects, monitorScale) {
+    const rounded = source.get_resource_scale();
+    const content = source.get_texture?.();
+    const texture = content?.get_texture();
+    if (windowEffects || rounded === monitorScale || !texture)
+        return [rounded, rounded];
+    const [, width, height] = content.get_preferred_size();
+    return [texture.get_width() / width, texture.get_height() / height]
+        .map(scale => Math.min(Math.max(scale, monitorScale), rounded));
+}
+
 // area painted by a window, in its own pixels
-export function paintedRegion(source) {
-    const scale = source.get_resource_scale();
+export function paintedRegion(source, windowEffects, monitorScale) {
+    const [scaleX, scaleY] = bufferScale(source, windowEffects, monitorScale);
     const volume = source.get_paint_volume();
     let x = 0, y = 0, width, height;
 
@@ -29,13 +42,14 @@ export function paintedRegion(source) {
     } else {
         [width, height] = source.get_size();
     }
-    const x0 = Math.floor(x * scale);
-    const y0 = Math.floor(y * scale);
+    const left = Math.floor(x * scaleX);
+    const top = Math.floor(y * scaleY);
     return {
-        x: x0,
-        y: y0,
-        width: Math.ceil((x + width) * scale) - x0,
-        height: Math.ceil((y + height) * scale) - y0,
-        scale,
+        x: left,
+        y: top,
+        width: Math.ceil((x + width) * scaleX) - left,
+        height: Math.ceil((y + height) * scaleY) - top,
+        scaleX,
+        scaleY,
     };
 }

@@ -5,7 +5,6 @@ import Cogl from 'gi://Cogl';
 import Graphene from 'gi://Graphene';
 
 import {getPipelines, setUniforms} from './shaders.js';
-import {paintedRegion} from './windows.js';
 
 // position and scale of the local origin in device pixels, for axis aligned
 // transforms only
@@ -31,21 +30,18 @@ function project(framebuffer, width, height) {
 }
 
 // where a preview lands on the screen, or null when it has to be drawn as usual
-export function measure(actor, framebuffer, windowEffects) {
-    const source = actor.get_source();
+export function measure(actor, framebuffer, region) {
     const [width, height] = actor.get_size();
     const device = project(framebuffer, width, height);
-    const region = device && source ? paintedRegion(source) : null;
-    if (!(region?.width > 0 && region.height > 0))
+    if (!device || !(region.width > 0 && region.height > 0))
         return null;
 
     // pixels of the window per local unit and per pixel on the screen
-    const [sourceWidth, sourceHeight] = source.get_size();
-    const nativeX = region.scale * sourceWidth / width;
-    const nativeY = region.scale * sourceHeight / height;
+    const [sourceWidth, sourceHeight] = actor.get_source().get_size();
+    const nativeX = region.scaleX * sourceWidth / width;
+    const nativeY = region.scaleY * sourceHeight / height;
     return {
         framebuffer,
-        windowEffects,
         device,
         region,
         size: [width * device.scaleX, height * device.scaleY],
@@ -70,21 +66,20 @@ function windowNode(actor, opacity, {framebuffer, texture}, pipeline, scaleX, sc
     return node;
 }
 
-// filters a window straight to the screen, for previews in motion and live
-// windows. returns null when it has to be drawn as usual
-export function motionNode(actor, view, scratch) {
+// filters a window straight to the screen, for previews in motion. returns null
+// when it has to be drawn as usual
+export function motionNode(actor, view, scratch, windowEffects) {
     const {region, nativeX, nativeY, footprintX, footprintY} = view;
     const footprint = Math.min(footprintX, footprintY);
     if (footprint < 1.001)
         return null;
-    const {mipmaps, motion} = getPipelines();
 
     // halved until one to two pixels are left to filter. painting the window
     // at half size does the first step for free, unless effects on it, which
     // are drawn without averaging, are in the way. mipmaps do the others
     const halvings = Math.floor(Math.log2(footprint));
-    const painted = view.windowEffects ? 0 : Math.min(halvings, 1);
-    const level = mipmaps ? halvings - painted : 0;
+    const painted = windowEffects ? 0 : Math.min(halvings, 1);
+    const level = halvings - painted;
     const reduction = 2 ** -painted;
     const scaleX = nativeX * reduction;
     const scaleY = nativeY * reduction;
@@ -98,9 +93,9 @@ export function motionNode(actor, view, scratch) {
     if (!buffer)
         return null;
 
-    const pipeline = motion[level > 0 ? 1 : 0];
+    const {motion, motionMipmaps} = getPipelines();
+    const pipeline = level > 0 ? motionMipmaps : motion;
     setUniforms(pipeline, {
-        'crisp_level': [level],
         'crisp_pixel': [
             footprintX * reduction / buffer.width,
             footprintY * reduction / buffer.height,
@@ -108,7 +103,7 @@ export function motionNode(actor, view, scratch) {
         // reading between pixels blurs more the fewer of them there are, this
         // keeps the sharpness steady while the size changes
         'crisp_contrast': [
-            (halvings > 0 ? 0.42 : 0.27) * 2 ** (painted + level) / footprint,
+            (halvings > 0 ? 0.62 : 0.4) * 2 ** halvings / footprint,
         ],
     });
     const node = windowNode(actor, -1, buffer, pipeline, scaleX, scaleY, -left, -top);
@@ -118,10 +113,15 @@ export function motionNode(actor, view, scratch) {
     return node;
 }
 
-// shows the sharp image of a settled preview, painting it first if necessary
-export function imageNode(actor, view, image, opacity) {
+// shows the image of a settled preview. with a scratch buffer the window is first
+// averaged into the image again. returns null when there is no memory for that
+export function imageNode(actor, view, image, scratch, fade) {
     const {device, region, nativeX, nativeY} = view;
-    const {buffer, width, height, pipeline, scratch} = image;
+    const {texture, framebuffer, width, height} = image;
+    const buffer = scratch?.fit(region.width, region.height, view.framebuffer);
+    if (buffer === null)
+        return null;
+
     // whole device pixels, so nothing resamples the image again
     const originX = region.x / nativeX;
     const originY = region.y / nativeY;
@@ -129,50 +129,40 @@ export function imageNode(actor, view, image, opacity) {
     const deviceY = device.y + originY * device.scaleY;
     const x = originX + (Math.round(deviceX) - deviceX) / device.scaleX;
     const y = originY + (Math.round(deviceY) - deviceY) / device.scaleY;
-    const box = Clutter.ActorBox.new(x, y,
-        x + width / device.scaleX, y + height / device.scaleY);
 
+    const {present} = getPipelines();
     const color = new Cogl.Color();
+    const opacity = actor.get_paint_opacity() / 255 * fade;
     color.init_from_4f(opacity, opacity, opacity, opacity);
-    pipeline.set_color(color);
+    present.set_color(color);
+    present.set_layer_texture(0, texture);
+    setUniforms(present, {
+        'crisp_pixel': [1 / width, 1 / height],
+        'crisp_contrast': [0.3],
+    });
 
-    // window at native size -> scratch -> filtered image -> screen
-    const node = scratch
-        ? Clutter.LayerNode.new_to_framebuffer(buffer.framebuffer, pipeline)
-        : Clutter.PipelineNode.new(pipeline);
-    node.add_texture_rectangle(box, 0, 0, 1, 1);
-    if (scratch)
-        node.add_child(averageNode(actor, view, width, height, scratch));
+    // window at native size -> scratch -> averaged image -> screen
+    const node = buffer
+        ? Clutter.LayerNode.new_to_framebuffer(framebuffer, present)
+        : Clutter.PipelineNode.new(present);
+    node.add_texture_rectangle(
+        Clutter.ActorBox.new(x, y, x + width / device.scaleX, y + height / device.scaleY),
+        0, 0, 1, 1);
+    if (buffer)
+        node.add_child(averageNode(actor, view, image, buffer));
     return node;
 }
 
-function averageNode(actor, {region, nativeX, nativeY}, width, height, buffer) {
-    const {average, mipmaps} = getPipelines();
-    const footprintX = region.width / width;
-    const footprintY = region.height / height;
-    // four to eight texels per pixel keep the averaging inside a level negligible
-    const level = mipmaps
-        ? Math.max(Math.floor(Math.log2(Math.max(footprintX, footprintY) / 4)), 0)
-        : 0;
-    const pipeline = average[level > 0 ? 1 : 0];
-    const ratio = 2 ** -level;
-
-    setUniforms(pipeline, {
-        'crisp_size': [buffer.width * ratio, buffer.height * ratio],
-        'crisp_limit': [region.width * ratio, region.height * ratio],
-        'crisp_footprint': [footprintX * ratio, footprintY * ratio],
-        'crisp_level': [level],
+function averageNode(actor, {region, nativeX, nativeY}, {width, height}, buffer) {
+    const {average} = getPipelines();
+    setUniforms(average, {
+        'crisp_size': [buffer.width, buffer.height],
+        'crisp_limit': [region.width, region.height],
+        'crisp_footprint': [region.width / width, region.height / height],
     });
-    const node = windowNode(actor, 255, buffer, pipeline, nativeX, nativeY,
+    const node = windowNode(actor, 255, buffer, average, nativeX, nativeY,
         -region.x, -region.y);
     node.add_texture_rectangle(Clutter.ActorBox.new(0, 0, width, height),
         0, 0, region.width / buffer.width, region.height / buffer.height);
     return node;
-}
-
-export function imagePipeline({texture, width, height}) {
-    const pipeline = getPipelines().present.copy();
-    pipeline.set_layer_texture(0, texture);
-    setUniforms(pipeline, {'crisp_texel': [1 / width, 1 / height]});
-    return pipeline;
 }
