@@ -6,7 +6,7 @@ import Shell from 'gi://Shell';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import {CrispEffect, EFFECT_NAME, removeAllEffects} from './effect.js';
+import {CopyEffect, CrispEffect, EFFECT_NAME, removeAllEffects} from './effect.js';
 
 function addEffect(actor) {
     if (actor instanceof Clutter.Clone && !actor.get_effect(EFFECT_NAME))
@@ -34,9 +34,12 @@ export default class CrispOverviewExtension extends Extension {
                 return clone;
             });
 
+        const {overviewGroup} = Main.layoutManager;
+        overviewGroup.add_effect_with_name(EFFECT_NAME, new CopyEffect());
+
         // previews only exist while the overview is shown
         if (Main.overview.visible) {
-            for (const actor of previewChildren(Main.layoutManager.overviewGroup))
+            for (const actor of previewChildren(overviewGroup))
                 addEffect(actor);
         }
     }
@@ -44,6 +47,7 @@ export default class CrispOverviewExtension extends Extension {
     disable() {
         this._injections.clear();
         this._injections = null;
+        Main.layoutManager.overviewGroup.remove_effect_by_name(EFFECT_NAME);
         removeAllEffects();
     }
 }

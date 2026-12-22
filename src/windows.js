@@ -7,13 +7,10 @@ export function hasEffects(source) {
         actor.get_effects().some(effect => effect.enabled));
 }
 
-// mutter draws small workspace thumbnails from a half size texture. that is also
-// what effects on a window would copy when the thumbnail comes first, and the
-// preview would show the blurry copy
-export function allowHalfSize(actor, allowed) {
-    actor.get_texture?.()?.set_create_mipmaps(allowed);
-    for (const child of actor.get_children())
-        allowHalfSize(child, allowed);
+// mutter makes a half size texture of windows that it draws small, which is of no
+// use when effects keep a copy of the window
+export function allowHalfSize(source, allowed) {
+    source.get_texture()?.set_create_mipmaps(allowed);
 }
 
 // pixels per local unit at which nothing resamples a window. with fractional

@@ -7,7 +7,7 @@ import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUti
 
 import {createBuffer, discard, dropScratch} from './buffers.js';
 import {imageNode, measure, motionNode} from './painting.js';
-import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
+import {dropPipelines, getPipelines, MAX_FOOTPRINT} from './shaders.js';
 import {allowHalfSize, hasEffects, paintedRegion} from './windows.js';
 
 export const EFFECT_NAME = 'crisp-overview';
@@ -51,7 +51,9 @@ export class CrispEffect extends Clutter.Effect {
     _fadeIn = null;
     _filter = null;
     _otherEffects = false;
-    _windowEffects = false;
+    // effects on the window, and whether their copy of it is out of date
+    windowEffects = false;
+    copyStale = false;
 
     vfunc_set_actor(actor) {
         if (this.get_actor())
@@ -85,10 +87,14 @@ export class CrispEffect extends Clutter.Effect {
             this._fade = this._fadeIn.get_progress();
             this.queue_repaint();
         });
+        actor.get_source().connectObject('damaged', () => {
+            this.copyStale = true;
+        }, this);
         this._checkWindow();
     }
 
     _detach() {
+        this.get_actor().get_source()?.disconnectObject(this);
         this._fadeIn.stop();
         this._fadeIn = null;
         this._dropImage();
@@ -123,11 +129,11 @@ export class CrispEffect extends Clutter.Effect {
         const source = this.get_actor().get_source();
         if (!source)
             return;
-        const found = hasEffects(source);
-        allowHalfSize(source, !found);
-        if (found !== this._windowEffects) {
-            this._windowEffects = found;
-            (source.get_first_child() ?? source).queue_redraw();
+        this.windowEffects = hasEffects(source);
+        allowHalfSize(source, !this.windowEffects);
+        if (this.windowEffects) {
+            source.get_first_child()?.queue_redraw();
+            this.copyStale = true;
         }
     }
 
@@ -151,7 +157,7 @@ export class CrispEffect extends Clutter.Effect {
             ...actor.peek_stage_views().map(view => view.get_scale()));
         if (!this._region || flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) {
             this._region = source &&
-                paintedRegion(source, this._windowEffects, monitorScale);
+                paintedRegion(source, this.windowEffects, monitorScale);
             this._stale = true;
         }
         const view = this._otherEffects
@@ -164,7 +170,7 @@ export class CrispEffect extends Clutter.Effect {
         if (!image || this._fade < 1) {
             // both looks share one buffer. a window that is painted into it for
             // both in one frame has to be painted at the same size
-            const native = this._windowEffects || (image !== null && this._stale);
+            const native = this.windowEffects || (image !== null && this._stale);
             node.add_child((view && motionNode(actor, view, native)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
@@ -210,4 +216,30 @@ export function removeAllEffects() {
     for (const effect of [...effects])
         effect.restore();
     dropPipelines();
+}
+
+// effects on a window, like rounded corners, copy it when it changes. if a small
+// workspace thumbnail is painted first, mutter gives them half size textures, and
+// the preview would show that blurry copy. this effect goes on the whole overview
+// and paints changed windows before anything else, where nobody sees them
+export class CopyEffect extends Clutter.Effect {
+    static {
+        GObject.registerClass(this);
+    }
+
+    _buffer = createBuffer(1, 1);
+
+    vfunc_paint_node(node) {
+        const stale = [...effects].filter(effect => effect.windowEffects && effect.copyStale);
+        if (stale.length > 0) {
+            const hidden = Clutter.LayerNode.new_to_framebuffer(
+                this._buffer.framebuffer, getPipelines().present);
+            for (const effect of stale) {
+                hidden.add_child(Clutter.ActorNode.new(effect.get_actor(), 255));
+                effect.copyStale = false;
+            }
+            node.add_child(hidden);
+        }
+        node.add_child(Clutter.ActorNode.new(this.get_actor(), -1));
+    }
 }
