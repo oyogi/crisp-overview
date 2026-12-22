@@ -44,7 +44,8 @@ cogl_texel = sum / (crisp_footprint.x * crisp_footprint.y);
 
 // both filters end by adding the difference between a pixel and the ones around
 // it, which keeps small text as defined as text drawn at that size. they have to
-// agree on the result, otherwise text would change tone once a preview stops
+// agree on the result, otherwise text would change tone once a preview stops. only
+// hdr highlights are brighter than their alpha
 const CONTRAST_DECLARATIONS = `
 uniform vec2 crisp_pixel;
 uniform float crisp_contrast;
@@ -53,7 +54,7 @@ vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
 }
 vec4 crisp_add(vec4 color, vec4 center, vec4 around) {
     vec3 sharp = color.rgb + crisp_contrast * (center.rgb - around.rgb / 4.0);
-    return vec4(clamp(sharp, vec3(0.0), vec3(color.a)), color.a);
+    return vec4(clamp(sharp, vec3(0.0), max(color.rgb, vec3(color.a))), color.a);
 }
 `;
 

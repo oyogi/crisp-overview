@@ -35,7 +35,7 @@ Log out and back in, then turn on **Crisp Overview** in the Extensions app.
 
 ## Compatibility
 
-GNOME 51, with Wayland and X11 windows at any display scale. Works alongside
+GNOME 51, with Wayland, X11 and HDR windows at any display scale. Works alongside
 Rounded Window Corners Reborn, whose own fix for blurry previews is turned off
 meanwhile.
 

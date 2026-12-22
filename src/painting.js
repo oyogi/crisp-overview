@@ -38,7 +38,7 @@ function project(framebuffer, width, height) {
 }
 
 // where a preview lands on the screen, or null when it has to be drawn as usual
-export function measure(actor, framebuffer, region) {
+export function measure(actor, framebuffer, region, deep) {
     const [width, height] = actor.get_size();
     const device = project(framebuffer, width, height);
     if (!device || !(region?.width > 0 && region.height > 0))
@@ -54,6 +54,7 @@ export function measure(actor, framebuffer, region) {
         framebuffer,
         device,
         region,
+        deep,
         size: [width * device.scaleX, height * device.scaleY],
         nativeX,
         nativeY,
@@ -65,14 +66,15 @@ export function measure(actor, framebuffer, region) {
 
 // makes room for a window in the scratch buffer, halved by painting it smaller or
 // not, with a transparent border that lets its edges blend smoothly
-function placeWindow({framebuffer, region, nativeX, nativeY, halvings}, painted) {
+function placeWindow(view, painted) {
+    const {framebuffer, region, deep, nativeX, nativeY, halvings} = view;
     const reduction = 2 ** -painted;
     const border = 2 << (halvings - painted);
     const left = Math.floor(region.x * reduction) - border;
     const top = Math.floor(region.y * reduction) - border;
     const width = Math.ceil((region.x + region.width) * reduction) + border - left;
     const height = Math.ceil((region.y + region.height) * reduction) + border - top;
-    const buffer = getScratch(width, height, framebuffer);
+    const buffer = getScratch(width, height, deep, framebuffer);
     return buffer && {
         buffer,
         left,

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import Clutter from 'gi://Clutter';
+
 // whether a window is drawn through effects, like rounded corners, which keep a
 // full size copy of it
 export function hasEffects(source) {
@@ -24,6 +26,13 @@ function bufferScale(source, windowEffects, monitorScale) {
     const [, width, height] = content.get_preferred_size();
     return [texture.get_width() / width, texture.get_height() / height]
         .map(scale => Math.min(Math.max(scale, monitorScale), rounded));
+}
+
+// whether 8 bits per color are not enough for what a window shows, like hdr video
+export function isDeep(actor) {
+    const {UINT8} = Clutter.EncodingRequiredFormat;
+    return actor.get_color_state().required_format() !== UINT8 ||
+        actor.get_children().some(isDeep);
 }
 
 // area painted by a window, in its own pixels

@@ -32,6 +32,6 @@ once per session. `journalctl -f -o cat /usr/bin/gnome-shell` shows its errors.
 - Run `npx eslint`.
 - Open the overview slowly with a touchpad, hover over a preview and close it again.
   Text should stay readable, never flash, and keep its tone when it stops moving.
-- Repeat with a second monitor, fractional scaling or Rounded Window Corners Reborn
-  if you use them.
+- Repeat with a second monitor, fractional scaling, HDR or Rounded Window Corners
+  Reborn if you use them.
 - Use [Conventional Commits](https://www.conventionalcommits.org), such as `fix(effect): …`.

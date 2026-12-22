@@ -13,8 +13,11 @@ export function coglContext() {
     return global.stage.get_context().get_backend().get_cogl_context();
 }
 
-export function createBuffer(width, height) {
-    const texture = Cogl.Texture2D.new_with_size(coglContext(), width, height);
+// a deep buffer also holds the colors of hdr windows, for twice the memory
+export function createBuffer(width, height, deep) {
+    const {RGBA_8888_PRE, RGBA_FP_16161616_PRE} = Cogl.PixelFormat;
+    const texture = Cogl.Texture2D.new_with_format(coglContext(), width, height,
+        deep ? RGBA_FP_16161616_PRE : RGBA_8888_PRE);
     const framebuffer = Cogl.Offscreen.new_with_texture(texture);
     try {
         framebuffer.allocate();
@@ -22,7 +25,7 @@ export function createBuffer(width, height) {
         return null;
     }
     framebuffer.orthographic(0, 0, width, height, -1, 1);
-    return {texture, framebuffer, width, height};
+    return {texture, framebuffer, width, height, deep};
 }
 
 // each buffer holds megabytes of gpu memory that the garbage collector does not
@@ -38,8 +41,8 @@ export function discard(buffer) {
 
 // the buffer that windows are painted into one after another, or null if one is
 // too large. it starts as large as the monitor, so that it rarely has to grow
-export function getScratch(width, height, monitor) {
-    if (scratch?.width >= width && scratch.height >= height)
+export function getScratch(width, height, deep, monitor) {
+    if (scratch?.width >= width && scratch.height >= height && (scratch.deep || !deep))
         return scratch;
     if (width > MAX_SIZE || height > MAX_SIZE)
         return null;
@@ -49,7 +52,7 @@ export function getScratch(width, height, monitor) {
         Math.max(height, scratch?.height ?? monitor.get_height() + 1),
     ].map(size => Math.ceil(size / STEP) * STEP);
     dropScratch();
-    scratch = createBuffer(w, h);
+    scratch = createBuffer(w, h, deep);
     return scratch;
 }
 

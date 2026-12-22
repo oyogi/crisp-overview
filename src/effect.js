@@ -8,7 +8,7 @@ import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUti
 import {createBuffer, discard, dropScratch} from './buffers.js';
 import {averageNode, imageNode, measure, motionNode} from './painting.js';
 import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
-import {allowHalfSize, hasEffects, paintedRegion} from './windows.js';
+import {allowHalfSize, hasEffects, isDeep, paintedRegion} from './windows.js';
 
 export const EFFECT_NAME = 'crisp-overview';
 
@@ -51,6 +51,7 @@ export class CrispEffect extends Clutter.Effect {
     _fadeIn = null;
     _filter = null;
     _otherEffects = false;
+    _deep = false;
     // effects on the window keep a copy of it, which CopyEffect renews by painting
     // this second clone. painting the preview itself out of turn can crash, clutter
     // may still point at an effect that was removed from it
@@ -133,6 +134,7 @@ export class CrispEffect extends Clutter.Effect {
         const source = actor.get_source();
         if (!source)
             return;
+        this._deep = isDeep(source);
         this._windowEffects = hasEffects(source);
         allowHalfSize(source, !this._windowEffects);
         if (this._windowEffects) {
@@ -170,7 +172,7 @@ export class CrispEffect extends Clutter.Effect {
         }
         const view = this._otherEffects
             ? null
-            : measure(actor, paintContext.get_framebuffer(), this._region);
+            : measure(actor, paintContext.get_framebuffer(), this._region, this._deep);
         const rested = view !== null && this._prepareImage(actor, view, monitorScale);
         // comes first, as windows may blur what is on the screen behind them
         const average = rested && this._stale
@@ -202,7 +204,7 @@ export class CrispEffect extends Clutter.Effect {
             this._size = size;
             this._unsettle();
         }
-        const {region, footprintX, footprintY} = view;
+        const {region, deep, footprintX, footprintY} = view;
         if (this._fade === 0 || !isSameSize(size, view.size, 0.1) ||
             Math.max(footprintX, footprintY) > MAX_FOOTPRINT)
             return false;
@@ -211,7 +213,7 @@ export class CrispEffect extends Clutter.Effect {
         const height = Math.max(Math.round(region.height / footprintY), 1);
         if (this._image?.width !== width || this._image.height !== height) {
             this._dropImage();
-            this._image = createBuffer(width, height);
+            this._image = createBuffer(width, height, deep);
             this._stale = true;
         }
         return this._image !== null;
