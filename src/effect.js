@@ -21,8 +21,8 @@ const effects = new Set();
 // true while the overview opens, closes or follows a swipe, even when the
 // fingers rest halfway
 function inTransition(actor) {
-    const preview = actor.get_parent()?.get_parent();
-    return preview?._overviewAdjustment?.getStateTransitionParams?.().transitioning ?? false;
+    const preview = actor.get_parent().get_parent();
+    return preview._overviewAdjustment?.getStateTransitionParams().transitioning;
 }
 
 // rounded window corners reborn puts a linear filter on every preview to hide
@@ -90,6 +90,7 @@ export class CrispEffect extends Clutter.Effect {
 
     _detach() {
         this._fadeIn.stop();
+        this._fadeIn = null;
         this._dropImage();
         effects.delete(this);
         if (effects.size > 0)

@@ -20,7 +20,7 @@ export function allowHalfSize(actor, allowed) {
 // scaling clutter rounds the scale up, but most windows are not that large
 function bufferScale(source, windowEffects, monitorScale) {
     const rounded = source.get_resource_scale();
-    const content = source.get_texture?.();
+    const content = source.get_texture();
     const texture = content?.get_texture();
     if (windowEffects || rounded === monitorScale || !texture)
         return [rounded, rounded];
