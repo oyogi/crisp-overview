@@ -134,7 +134,7 @@ export class CrispEffect extends Clutter.Effect {
         const source = actor.get_source();
         if (!source)
             return;
-        this._deep = isDeep(source);
+        this._region = null;
         this._windowEffects = hasEffects(source);
         allowHalfSize(source, !this._windowEffects);
         if (this._windowEffects) {
@@ -166,6 +166,7 @@ export class CrispEffect extends Clutter.Effect {
         const monitorScale = Math.max(
             ...actor.peek_stage_views().map(view => view.get_scale()));
         if (!this._region || flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) {
+            this._deep = source ? isDeep(source) : false;
             this._region = source &&
                 paintedRegion(source, this._windowEffects, monitorScale);
             this._stale = true;
@@ -211,7 +212,7 @@ export class CrispEffect extends Clutter.Effect {
 
         const width = Math.max(Math.round(region.width / footprintX), 1);
         const height = Math.max(Math.round(region.height / footprintY), 1);
-        if (this._image?.width !== width || this._image.height !== height) {
+        if (this._image?.width !== width || this._image.height !== height || this._image.deep !== deep) {
             this._dropImage();
             this._image = createBuffer(width, height, deep);
             this._stale = true;
