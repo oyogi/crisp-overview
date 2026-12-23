@@ -15,6 +15,8 @@ export function coglContext() {
 
 // a deep buffer also holds the colors of hdr windows, for twice the memory
 export function createBuffer(width, height, deep) {
+    if (width > MAX_SIZE || height > MAX_SIZE)
+        return null;
     const {RGBA_8888_PRE, RGBA_FP_16161616_PRE} = Cogl.PixelFormat;
     const texture = Cogl.Texture2D.new_with_format(coglContext(), width, height,
         deep ? RGBA_FP_16161616_PRE : RGBA_8888_PRE);
@@ -50,7 +52,7 @@ export function getScratch(width, height, deep, monitor) {
     const [w, h] = [
         Math.max(width, scratch?.width ?? monitor.get_width() + 1),
         Math.max(height, scratch?.height ?? monitor.get_height() + 1),
-    ].map(size => Math.ceil(size / STEP) * STEP);
+    ].map(size => Math.min(MAX_SIZE, Math.ceil(size / STEP) * STEP));
     dropScratch();
     scratch = createBuffer(w, h, deep);
     return scratch;
