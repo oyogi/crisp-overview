@@ -6,10 +6,10 @@
 
 **Sharp window previews in the GNOME overview.**
 
-![GNOME 51](https://img.shields.io/badge/GNOME-51-4a86cf?logo=gnome&logoColor=white)
-![Version 1.1.1](https://img.shields.io/badge/version-1.1.1-62a0ea)
-[![CI](https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml)
-[![License GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-1a5fb4)](LICENSE)
+<a href="https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml"><img src="https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" align="middle"></a>
+`GNOME 51`
+[`v1.1.1`](src/metadata.json)
+[`GPL-2.0-or-later`](LICENSE)
 
 [Install](#install) · [Update](#update-from-main) · [Compatibility](#compatibility) · [Português](README.pt-BR.md)
 

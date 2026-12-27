@@ -6,10 +6,10 @@
 
 **Janelas mais nítidas na visão geral do GNOME.**
 
-![GNOME 51](https://img.shields.io/badge/GNOME-51-4a86cf?logo=gnome&logoColor=white)
-![Versão 1.1.1](https://img.shields.io/badge/version-1.1.1-62a0ea)
-[![CI](https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml)
-[![Licença GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-1a5fb4)](LICENSE)
+<a href="https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml"><img src="https://github.com/oyogi/crisp-overview/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" align="middle"></a>
+`GNOME 51`
+[`v1.1.1`](src/metadata.json)
+[`GPL-2.0-or-later`](LICENSE)
 
 [Instalar](#instalar) · [Atualizar](#atualizar) · [Compatibilidade](#compatibilidade) · [English](README.md)
 

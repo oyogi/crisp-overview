@@ -20,13 +20,15 @@ jobs:
       - name: Lint
         run: npx eslint
 
-      - name: Validate metadata and version badge
+      - name: Check metadata and the version in both README files
         run: |
           jq -e '.uuid and .name and .description and .url
             and (."shell-version" | length > 0)
             and (."version-name" | test("^[A-Za-z0-9. ]{1,16}$"))' src/metadata.json
           version=$(jq -r '."version-name"' src/metadata.json)
-          grep -Fq "![Version $version](https://img.shields.io/badge/version-$version-" README.md
+          for guide in README.md README.pt-BR.md; do
+            grep -Fq "[\`v$version\`](src/metadata.json)" "$guide"
+          done
 
       - name: Pack
         run: |
