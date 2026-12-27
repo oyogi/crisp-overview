@@ -64,7 +64,8 @@ export function resizeImage(image, width, height, deep, immediate) {
     }
     if (!buffer)
         return null;
-    if (immediate) {
+    // a reused buffer can still have a smaller viewport after animations resume
+    if (immediate || buffer === image?.buffer) {
         buffer.framebuffer.set_viewport(0, 0, width, height);
         buffer.framebuffer.orthographic(0, 0, width, height, -1, 1);
     }
