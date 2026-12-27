@@ -14,9 +14,12 @@ export function hasEffects(actor) {
 // scaling clutter rounds the scale up, but most windows are not that large
 function bufferScale(source, windowEffects, monitorScale) {
     const rounded = source.get_resource_scale();
+    if (windowEffects || rounded === monitorScale)
+        return [rounded, rounded];
+
     const content = source.get_texture();
     const texture = content?.get_texture();
-    if (windowEffects || rounded === monitorScale || !texture)
+    if (!texture)
         return [rounded, rounded];
     const [, width, height] = content.get_preferred_size();
     return [texture.get_width() / width, texture.get_height() / height]

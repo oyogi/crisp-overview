@@ -20,16 +20,24 @@ jobs:
       - name: Lint
         run: npx eslint
 
-      - name: Validate metadata
-        run: >
+      - name: Validate metadata and version badge
+        run: |
           jq -e '.uuid and .name and .description and .url
-          and (."shell-version" | length > 0)' src/metadata.json
+            and (."shell-version" | length > 0)
+            and (."version-name" | test("^[A-Za-z0-9. ]{1,16}$"))' src/metadata.json
+          version=$(jq -r '."version-name"' src/metadata.json)
+          grep -Fq "![Version $version](https://img.shields.io/badge/version-$version-" README.md
 
       - name: Pack
         run: |
           uuid=$(jq -r .uuid src/metadata.json)
           mkdir -p dist
           (cd src && zip -X "../dist/$uuid.shell-extension.zip" metadata.json *.js)
+          export XDG_DATA_HOME="$RUNNER_TEMP/crisp-test"
+          dest="$XDG_DATA_HOME/gnome-shell/extensions/$uuid"
+          mkdir -p "$dest"
+          unzip -q "dist/$uuid.shell-extension.zip" -d "$dest"
+          make verify
 
       - uses: actions/upload-artifact@v7
         with:

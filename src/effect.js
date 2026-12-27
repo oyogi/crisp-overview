@@ -80,6 +80,8 @@ export class CrispEffect extends Clutter.Effect {
         effects.add(this);
 
         this._syncAnimations();
+        // remove_window() can unparent a preview without destroying it
+        actor.connectObject('parent-set', () => actor.remove_effect(this), this);
         // clutter clears the source of a clone before detaching its effects
         this._source = actor.get_source();
         this._source.connectObject('damaged', () => {
@@ -118,6 +120,7 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     _detach() {
+        this.get_actor().disconnectObject(this);
         for (const filter of this._filters)
             this._restoreFilter(filter);
         this._source.disconnectObject(this);
@@ -281,16 +284,20 @@ export class CopyEffect extends Clutter.Effect {
     }
 
     vfunc_paint_node(node) {
-        const hidden = Clutter.ClipNode.new();
-        hidden.add_rectangle(new Clutter.ActorBox());
+        let hidden = null;
         for (const effect of effects) {
             // mutter crashes on some windows if their clone is not on the stage
-            if (effect.copyStale && effect.clone?.get_stage()) {
-                hidden.add_child(Clutter.ActorNode.new(effect.clone, 255));
-                effect.copyStale = false;
+            if (!effect.copyStale || !effect.clone?.get_stage())
+                continue;
+            if (!hidden) {
+                hidden = Clutter.ClipNode.new();
+                hidden.add_rectangle(new Clutter.ActorBox());
             }
+            hidden.add_child(Clutter.ActorNode.new(effect.clone, 255));
+            effect.copyStale = false;
         }
-        node.add_child(hidden);
+        if (hidden)
+            node.add_child(hidden);
         node.add_child(Clutter.ActorNode.new(this.get_actor(), -1));
     }
 }
