@@ -30,7 +30,8 @@ function inTransition(actor) {
 // the blur this extension removes, and it allocates a new buffer per frame while
 // the preview changes size, gigabytes during a slow swipe
 function isRedundantFilter(effect) {
-    return GObject.type_name(effect.constructor.$gtype).includes('linear_filter_effect');
+    return effect instanceof Clutter.ShaderEffect &&
+        GObject.type_name(effect.constructor.$gtype) === 'Gjs_effect_linear_filter_effect_';
 }
 
 function isSameSize(a, b, tolerance) {
@@ -51,7 +52,7 @@ export class CrispEffect extends Clutter.Effect {
     // how much of the image is shown over the preview in motion
     _fade = 0;
     _fadeIn = null;
-    _filter = null;
+    _filters = new Set();
     _otherEffects = false;
     _deep = false;
     // effects on the window keep a copy of it, which CopyEffect renews by painting
@@ -117,6 +118,8 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     _detach() {
+        for (const filter of this._filters)
+            this._restoreFilter(filter);
         this._source.disconnectObject(this);
         this._source = null;
         this.clone?.destroy();
@@ -144,12 +147,21 @@ export class CrispEffect extends Clutter.Effect {
             if (effect === this || !effect.enabled)
                 continue;
             if (isRedundantFilter(effect)) {
+                if (!this._filters.has(effect)) {
+                    this._filters.add(effect);
+                    effect.connectObject('notify::actor', () => this._restoreFilter(effect), this);
+                }
                 effect.enabled = false;
-                this._filter = effect;
             } else {
                 this._otherEffects = true;
             }
         }
+    }
+
+    _restoreFilter(filter) {
+        filter.disconnectObject(this);
+        this._filters.delete(filter);
+        filter.enabled = true;
     }
 
     _checkWindow() {
@@ -249,18 +261,11 @@ export class CrispEffect extends Clutter.Effect {
         }
         return this._image !== null;
     }
-
-    // puts the preview back as it was found
-    restore() {
-        if (this._filter)
-            this._filter.enabled = true;
-        this.get_actor().remove_effect(this);
-    }
 }
 
 export function removeAllEffects() {
     for (const effect of [...effects])
-        effect.restore();
+        effect.get_actor().remove_effect(effect);
     clearSpares();
     dropPipelines();
 }
