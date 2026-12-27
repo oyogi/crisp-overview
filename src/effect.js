@@ -41,6 +41,7 @@ export class CrispEffect extends Clutter.Effect {
         GObject.registerClass(this);
     }
 
+    _source = null;
     _size = [0, 0];
     _region = null;
     _image = null;
@@ -91,14 +92,16 @@ export class CrispEffect extends Clutter.Effect {
             this._fade = this._fadeIn.get_progress();
             this.queue_repaint();
         });
-        actor.get_source().connectObject('damaged', () => {
+        this._source = actor.get_source();
+        this._source.connectObject('damaged', () => {
             this.copyStale = true;
         }, this);
         this._checkWindow();
     }
 
     _detach() {
-        this.get_actor().get_source()?.disconnectObject(this);
+        this._source.disconnectObject(this);
+        this._source = null;
         this._fadeIn.stop();
         this._fadeIn = null;
         this._dropImage();
