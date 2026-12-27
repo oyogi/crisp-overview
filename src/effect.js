@@ -2,6 +2,7 @@
 
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
+import St from 'gi://St';
 
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
@@ -73,13 +74,35 @@ export class CrispEffect extends Clutter.Effect {
         if (effects.size === 0) {
             global.stage.connectObject('before-update',
                 () => effects.forEach(effect => effect._checkEffects()), effects);
+            St.Settings.get().connectObject('notify::enable-animations',
+                () => effects.forEach(effect => effect._syncAnimations()), effects);
         }
         effects.add(this);
 
+        this._syncAnimations();
+        // clutter clears the source of a clone before detaching its effects
+        this._source = actor.get_source();
+        this._source.connectObject('damaged', () => {
+            this.copyStale = true;
+        }, this);
+        this._checkWindow();
+    }
+
+    _syncAnimations() {
+        this._fadeIn?.stop();
+        this._fadeIn = null;
+        const duration = adjustAnimationTime(FADE_MS);
+        if (!duration) {
+            this._fade = 1;
+            this.queue_repaint();
+            return;
+        }
+
+        const actor = this.get_actor();
         this._fadeIn = new Clutter.Timeline({
             actor,
             delay: SETTLE_MS,
-            duration: adjustAnimationTime(FADE_MS) || 1,
+            duration,
             progress_mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         });
         this._fadeIn.connect('started', () => {
@@ -92,17 +115,12 @@ export class CrispEffect extends Clutter.Effect {
             this._fade = this._fadeIn.get_progress();
             this.queue_repaint();
         });
-        this._source = actor.get_source();
-        this._source.connectObject('damaged', () => {
-            this.copyStale = true;
-        }, this);
-        this._checkWindow();
     }
 
     _detach() {
         this._source.disconnectObject(this);
         this._source = null;
-        this._fadeIn.stop();
+        this._fadeIn?.stop();
         this._fadeIn = null;
         this._dropImage();
         effects.delete(this);
@@ -111,6 +129,7 @@ export class CrispEffect extends Clutter.Effect {
 
         // the overview is closed
         global.stage.disconnectObject(effects);
+        St.Settings.get().disconnectObject(effects);
         dropScratch();
         releaseTextures();
         for (const source of global.get_window_actors())
@@ -153,8 +172,10 @@ export class CrispEffect extends Clutter.Effect {
 
     // shows the preview as if in motion until it has rested for a while
     _unsettle() {
-        this._fade = 0;
         this._dropImage();
+        if (!this._fadeIn)
+            return;
+        this._fade = 0;
         this._fadeIn.stop();
         this._fadeIn.start();
     }
@@ -211,11 +232,14 @@ export class CrispEffect extends Clutter.Effect {
         }
         const {region, deep, footprintX, footprintY} = view;
         if (this._fade === 0 || !isSameSize(size, view.size, 0.1) ||
-            Math.max(footprintX, footprintY) > MAX_FOOTPRINT)
+            (!this._fadeIn && inTransition(actor)))
             return false;
 
         const width = Math.max(Math.round(region.width / footprintX), 1);
         const height = Math.max(Math.round(region.height / footprintY), 1);
+        // rounding a narrow preview down can put a pixel beyond the shader's reach
+        if (region.width > width * MAX_FOOTPRINT || region.height > height * MAX_FOOTPRINT)
+            return false;
         if (this._image?.width !== width || this._image.height !== height || this._image.deep !== deep) {
             this._dropImage();
             this._image = createBuffer(width, height, deep);
