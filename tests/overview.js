@@ -98,6 +98,7 @@ async function checkPreviewFilter(effect) {
 async function checkResize(effect) {
     const preview = effect.get_actor().get_parent().get_parent();
     const [x, y] = preview.get_scale();
+    const original = effect._image.width;
     const textures = new Set();
     for (let i = 1; i <= 5; i++) {
         const width = effect._image.width;
@@ -109,6 +110,23 @@ async function checkResize(effect) {
     }
     check(textures.size <= 2, 'Small resizes keep allocating textures');
     preview.set_scale(x, y);
+    await waitFor(() => effect._image?.width === original && !effect._stale, 'Preview did not return to size');
+}
+
+// grow the painted area to fill the padded texture without resizing the preview
+async function checkPaintVolume(source, effect) {
+    const {width, height} = effect._image.buffer;
+    const [w, h] = source.get_size();
+    const extra = new St.Widget({
+        width: Math.round(width * w / effect._size[0]),
+        height: Math.round(height * h / effect._size[1]),
+    });
+    source.add_child(extra);
+    await waitFor(() => effect._image?.width === width && effect._image.height === height && !effect._stale,
+        'The painted area did not grow');
+    const [, , vw, vh] = effect._image.buffer.framebuffer.get_viewport4fv();
+    check(vw === width && vh === height, 'The old viewport clips the larger image');
+    extra.destroy();
 }
 
 export async function run() {
@@ -140,6 +158,7 @@ export async function run() {
     await checkResize(instant);
     settings.uninhibit_animations();
     check(instant._fadeIn, 'Animations did not resume');
+    await checkPaintVolume(source, instant);
 
     Main.extensionManager.disableExtension(UUID);
     await waitFor(() => extension.state === 2, 'Could not disable the extension');
