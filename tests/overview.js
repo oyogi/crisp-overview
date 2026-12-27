@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -91,8 +92,50 @@ async function checkPreviewFilter(effect) {
     actor.add_effect(filter);
     await waitFor(() => effect._otherEffects || !filter.enabled, 'Preview effect went unnoticed');
     check(filter.enabled, 'An unrelated preview filter was disabled');
+    check(!effect._image, 'The bypassed preview kept its image');
     actor.remove_effect(filter);
-    await waitFor(() => !effect._otherEffects, 'Preview filter still active');
+    await waitFor(() => !effect._otherEffects && effect._image && !effect._stale,
+        'Preview did not resume after filter removal');
+}
+
+async function checkRounded(source) {
+    const manager = Main.extensionManager;
+    const rounded = manager.lookup('rounded-window-corners@fxgn');
+    check(rounded, 'Expected the Rounded Window Corners Reborn ZIP');
+
+    // load crisp last so toggling it leaves the same rounded preview in place
+    manager.disableExtension(UUID);
+    await waitFor(() => manager.lookup(UUID).state === 2, 'Could not disable Crisp');
+    manager.enableExtension(rounded.uuid);
+    await waitFor(() => source.get_effect('Rounded Corners Effect')?.enabled, 'Corners were not applied');
+    manager.enableExtension(UUID);
+    await waitFor(() => manager.lookup(UUID).state === 1, 'Could not enable Crisp');
+
+    const effect = await open(source);
+    const actor = effect.get_actor();
+    const preview = actor.get_parent().get_parent();
+    const shadow = preview.get_children().find(child => child.name === 'Shadow Actor (Overview)');
+    const filter = actor.get_effects().find(e => e instanceof Clutter.ShaderEffect);
+    check(shadow?.get_source() && filter && !filter.enabled, 'Expected a shadow and a suppressed linear filter');
+
+    const other = new Clutter.DesaturateEffect({factor: 1});
+    actor.add_effect(other);
+    await waitFor(() => effect._otherEffects, 'Preview did not fall back');
+    check(filter.enabled && other.enabled, 'Crisp suppressed the linear filter while bypassed');
+    check(!effect.clone && !effect._image, 'Bypassed preview retained a copy');
+    other.enabled = false;
+    await waitFor(() => !filter.enabled && effect._image && !effect._stale, 'Crisp did not resume');
+    other.enabled = true;
+    await waitFor(() => filter.enabled, 'Reactivated effect did not restore the linear filter');
+    actor.remove_effect(other);
+    await waitFor(() => !filter.enabled && effect.clone, 'Removing the other effect did not restore Crisp');
+    manager.disableExtension(UUID);
+    await waitFor(() => filter.enabled && !effects(source).length, 'Linear filter was not restored');
+    manager.enableExtension(UUID);
+    await waitFor(() => !filter.enabled && effects(source).length === 1, 'Linear filter was not suppressed again');
+    check(shadow.get_source() && source.get_effect('Rounded Corners Effect')?.enabled, 'Corners or shadow lost');
+    await close(source);
+    console.log(`Tested Rounded Window Corners Reborn ${rounded.metadata.version}`);
 }
 
 // a layout can drop a clone while the window and the clone are still alive
@@ -189,6 +232,9 @@ export async function run() {
     clone.destroy();
     decoration.destroy();
     await close(source);
+
+    if (GLib.getenv('ROUNDED_ZIP'))
+        await checkRounded(source);
 
     async function cycle() {
         await open(source);

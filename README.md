@@ -7,7 +7,7 @@
 **Sharp window previews in the GNOME overview.**
 
 ![GNOME 51](https://img.shields.io/badge/GNOME-51-4a86cf?logo=gnome&logoColor=white)
-![Version 1.1](https://img.shields.io/badge/version-1.1-62a0ea)
+![Version 1.1.1](https://img.shields.io/badge/version-1.1.1-62a0ea)
 ![License GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-1a5fb4)
 
 <img src="media/comparison.png" width="820" alt="An overview with four windows. Below it, code and text from two of the previews at 4 times their size: blurry and uneven in GNOME 51, clean and readable with Crisp Overview">
@@ -50,9 +50,13 @@ After signing back in, check the version in **Extensions** or run
 
 ## Compatibility
 
-GNOME 51, with Wayland, X11 and HDR windows at any display scale. Works alongside
-Rounded Window Corners Reborn, whose own fix for blurry previews is turned off
-meanwhile.
+GNOME 51, with Wayland, X11 and HDR windows at any display scale. Crisp Overview
+keeps the corners and shadows from Rounded Window Corners Reborn. It temporarily
+disables the redundant linear filter while sharpening a preview and restores it
+when another effect takes over or Crisp Overview is disabled.
+
+If GNOME restarts Rounded Window Corners Reborn 26 while the overview is open,
+its shadows can disappear until you close and reopen the overview.
 
 ## License
 

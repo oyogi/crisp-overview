@@ -121,8 +121,7 @@ export class CrispEffect extends Clutter.Effect {
 
     _detach() {
         this.get_actor().disconnectObject(this);
-        for (const filter of this._filters)
-            this._restoreFilter(filter);
+        this._restoreFilters();
         this._source.disconnectObject(this);
         this._source = null;
         this.clone?.destroy();
@@ -144,21 +143,35 @@ export class CrispEffect extends Clutter.Effect {
 
     // clear_effects() doesn't notify, and an effect can be toggled in place
     _checkEffects() {
+        const attached = this.get_actor().get_effects();
+        const otherEffects = attached.some(effect =>
+            effect !== this && effect.enabled && !isRedundantFilter(effect));
+        if (otherEffects && this._otherEffects)
+            return;
+        this._otherEffects = otherEffects;
         this._checkWindow();
-        this._otherEffects = false;
-        for (const effect of this.get_actor().get_effects()) {
-            if (effect === this || !effect.enabled)
-                continue;
-            if (isRedundantFilter(effect)) {
-                if (!this._filters.has(effect)) {
-                    this._filters.add(effect);
-                    effect.connectObject('notify::actor', () => this._restoreFilter(effect), this);
-                }
-                effect.enabled = false;
-            } else {
-                this._otherEffects = true;
-            }
+
+        // the linear filter is only redundant while we draw the preview
+        if (this._otherEffects) {
+            this._restoreFilters();
+            this._dropImage();
+            this._region = null;
+            return;
         }
+        for (const filter of attached) {
+            if (filter === this || !filter.enabled || !isRedundantFilter(filter))
+                continue;
+            if (!this._filters.has(filter)) {
+                this._filters.add(filter);
+                filter.connectObject('notify::actor', () => this._restoreFilter(filter), this);
+            }
+            filter.enabled = false;
+        }
+    }
+
+    _restoreFilters() {
+        for (const filter of this._filters)
+            this._restoreFilter(filter);
     }
 
     _restoreFilter(filter) {
@@ -170,7 +183,7 @@ export class CrispEffect extends Clutter.Effect {
     _checkWindow() {
         const actor = this.get_actor();
         const source = actor.get_source();
-        const active = source !== null && hasEffects(source);
+        const active = !this._otherEffects && source !== null && hasEffects(source);
         if (active === (this.clone !== null))
             return;
 
@@ -212,6 +225,10 @@ export class CrispEffect extends Clutter.Effect {
 
     vfunc_paint_node(node, paintContext, flags) {
         const actor = this.get_actor();
+        if (this._otherEffects) {
+            node.add_child(Clutter.ActorNode.new(actor, -1));
+            return;
+        }
         const source = actor.get_source();
         const monitorScale = Math.max(
             ...actor.peek_stage_views().map(view => view.get_scale()));
@@ -221,9 +238,7 @@ export class CrispEffect extends Clutter.Effect {
                 paintedRegion(source, this.clone !== null, monitorScale);
             this._stale = true;
         }
-        const view = this._otherEffects
-            ? null
-            : measure(actor, paintContext.get_framebuffer(), this._region, this._deep);
+        const view = measure(actor, paintContext.get_framebuffer(), this._region, this._deep);
         const rested = view !== null && this._prepareImage(actor, view, monitorScale);
         // comes first, as windows may blur what is on the screen behind them
         const painted = rested && this._stale
