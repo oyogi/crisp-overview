@@ -110,6 +110,15 @@ export function getPipelines() {
     return pipelines;
 }
 
+// the pipelines outlive the overview and would keep its last textures alive
+export function releaseTextures() {
+    if (!pipelines)
+        return;
+    const {average, present, motion, motionMipmaps} = pipelines;
+    for (const pipeline of [average, present, motion, motionMipmaps])
+        pipeline.set_layer_null_texture(0);
+}
+
 export function dropPipelines() {
     pipelines = null;
 }

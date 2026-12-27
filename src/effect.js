@@ -5,9 +5,9 @@ import GObject from 'gi://GObject';
 
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
-import {createBuffer, discard, dropScratch} from './buffers.js';
+import {clearSpares, createBuffer, discard, dropScratch} from './buffers.js';
 import {averageNode, imageNode, measure, motionNode} from './painting.js';
-import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
+import {dropPipelines, MAX_FOOTPRINT, releaseTextures} from './shaders.js';
 import {allowHalfSize, hasEffects, isDeep, paintedRegion} from './windows.js';
 
 export const EFFECT_NAME = 'crisp-overview';
@@ -112,6 +112,7 @@ export class CrispEffect extends Clutter.Effect {
         // the overview is closed
         global.stage.disconnectObject(effects);
         dropScratch();
+        releaseTextures();
         for (const source of global.get_window_actors())
             allowHalfSize(source, true);
     }
@@ -235,6 +236,7 @@ export class CrispEffect extends Clutter.Effect {
 export function removeAllEffects() {
     for (const effect of [...effects])
         effect.restore();
+    clearSpares();
     dropPipelines();
 }
 
