@@ -2,7 +2,7 @@ UUID = crisp-overview@oyogi.github.io
 SOURCES = $(wildcard src/*.js) src/metadata.json
 ZIP = dist/$(UUID).shell-extension.zip
 
-.PHONY: all pack install uninstall lint clean
+.PHONY: all pack install uninstall lint test clean
 
 all: pack
 
@@ -21,6 +21,9 @@ uninstall:
 
 lint:
 	npx eslint
+
+test: $(ZIP)
+	bash tests/overview.sh "$<"
 
 clean:
 	rm -rf dist

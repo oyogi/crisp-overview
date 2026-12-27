@@ -16,6 +16,18 @@ make install
 Log out and back in to try a change: GNOME Shell loads the code of an extension only
 once per session. `journalctl -f -o cat /usr/bin/gnome-shell` shows its errors.
 
+## Test in an isolated Shell
+
+Run `make test` with GNOME Shell 51, its performance helper, Mesa software
+rendering, `dbus-run-session`, `timeout` and `unzip` installed. It packs the
+extension and starts a headless Wayland session with a virtual monitor,
+temporary settings and private D-Bus buses. It leaves your running Shell alone.
+
+The test samples a translucent window during the fade, toggles a window effect
+and animations, then disables and enables the extension with the overview open.
+It keeps the window alive across 20 more cycles to catch leftover signals and
+forces garbage collection to check that graphics resources can be released.
+
 ## Code
 
 | File | What it does |

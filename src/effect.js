@@ -2,13 +2,14 @@
 
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
+import St from 'gi://St';
 
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
-import {createBuffer, discard, dropScratch} from './buffers.js';
-import {averageNode, imageNode, measure, motionNode} from './painting.js';
-import {dropPipelines, MAX_FOOTPRINT} from './shaders.js';
-import {allowHalfSize, hasEffects, isDeep, paintedRegion} from './windows.js';
+import {clearSpares, discard, dropScratch, resizeImage} from './buffers.js';
+import {averageWindow, imageNode, measure, motionNode} from './painting.js';
+import {dropPipelines, MAX_FOOTPRINT, releaseTextures} from './shaders.js';
+import {hasEffects, isDeep, paintedRegion} from './windows.js';
 
 export const EFFECT_NAME = 'crisp-overview';
 
@@ -29,7 +30,8 @@ function inTransition(actor) {
 // the blur this extension removes, and it allocates a new buffer per frame while
 // the preview changes size, gigabytes during a slow swipe
 function isRedundantFilter(effect) {
-    return GObject.type_name(effect.constructor.$gtype).includes('linear_filter_effect');
+    return effect instanceof Clutter.ShaderEffect &&
+        GObject.type_name(effect.constructor.$gtype) === 'Gjs_effect_linear_filter_effect_';
 }
 
 function isSameSize(a, b, tolerance) {
@@ -41,6 +43,7 @@ export class CrispEffect extends Clutter.Effect {
         GObject.registerClass(this);
     }
 
+    _source = null;
     _size = [0, 0];
     _region = null;
     _image = null;
@@ -49,13 +52,12 @@ export class CrispEffect extends Clutter.Effect {
     // how much of the image is shown over the preview in motion
     _fade = 0;
     _fadeIn = null;
-    _filter = null;
+    _filters = new Set();
     _otherEffects = false;
     _deep = false;
     // effects on the window keep a copy of it, which CopyEffect renews by painting
     // this second clone. painting the preview itself out of turn can crash, clutter
     // may still point at an effect that was removed from it
-    _windowEffects = false;
     clone = null;
     copyStale = false;
 
@@ -72,34 +74,58 @@ export class CrispEffect extends Clutter.Effect {
         if (effects.size === 0) {
             global.stage.connectObject('before-update',
                 () => effects.forEach(effect => effect._checkEffects()), effects);
+            St.Settings.get().connectObject('notify::enable-animations',
+                () => effects.forEach(effect => effect._syncAnimations()), effects);
         }
         effects.add(this);
 
+        this._syncAnimations();
+        // clutter clears the source of a clone before detaching its effects
+        this._source = actor.get_source();
+        this._source.connectObject('damaged', () => {
+            this.copyStale = this.clone !== null;
+        }, this);
+        this._checkWindow();
+    }
+
+    _syncAnimations() {
+        this._fadeIn?.stop();
+        this._fadeIn = null;
+        const duration = adjustAnimationTime(FADE_MS);
+        if (!duration) {
+            this._fade = 1;
+            this.queue_repaint();
+            return;
+        }
+
+        const actor = this.get_actor();
         this._fadeIn = new Clutter.Timeline({
             actor,
             delay: SETTLE_MS,
-            duration: adjustAnimationTime(FADE_MS) || 1,
+            duration,
             progress_mode: Clutter.AnimationMode.EASE_OUT_QUAD,
         });
         this._fadeIn.connect('started', () => {
             if (inTransition(actor))
                 this._unsettle();
-            else
-                this._checkWindow();
+            else if (this.clone)
+                this._refreshCopy();
         });
         this._fadeIn.connect('new-frame', () => {
             this._fade = this._fadeIn.get_progress();
             this.queue_repaint();
         });
-        actor.get_source().connectObject('damaged', () => {
-            this.copyStale = true;
-        }, this);
-        this._checkWindow();
     }
 
     _detach() {
-        this.get_actor().get_source()?.disconnectObject(this);
-        this._fadeIn.stop();
+        for (const filter of this._filters)
+            this._restoreFilter(filter);
+        this._source.disconnectObject(this);
+        this._source = null;
+        this.clone?.destroy();
+        this.clone = null;
+        this.copyStale = false;
+        this._fadeIn?.stop();
         this._fadeIn = null;
         this._dropImage();
         effects.delete(this);
@@ -108,55 +134,76 @@ export class CrispEffect extends Clutter.Effect {
 
         // the overview is closed
         global.stage.disconnectObject(effects);
+        St.Settings.get().disconnectObject(effects);
         dropScratch();
-        for (const source of global.get_window_actors())
-            allowHalfSize(source, true);
+        releaseTextures();
     }
 
-    // effects of other extensions on the preview
+    // clear_effects() doesn't notify, and an effect can be toggled in place
     _checkEffects() {
+        this._checkWindow();
         this._otherEffects = false;
         for (const effect of this.get_actor().get_effects()) {
             if (effect === this || !effect.enabled)
                 continue;
             if (isRedundantFilter(effect)) {
+                if (!this._filters.has(effect)) {
+                    this._filters.add(effect);
+                    effect.connectObject('notify::actor', () => this._restoreFilter(effect), this);
+                }
                 effect.enabled = false;
-                this._filter = effect;
             } else {
                 this._otherEffects = true;
             }
         }
     }
 
-    // effects on the window, which can get new surfaces as well
+    _restoreFilter(filter) {
+        filter.disconnectObject(this);
+        this._filters.delete(filter);
+        filter.enabled = true;
+    }
+
     _checkWindow() {
         const actor = this.get_actor();
         const source = actor.get_source();
-        if (!source)
+        const active = source !== null && hasEffects(source);
+        if (active === (this.clone !== null))
             return;
+
         this._region = null;
-        this._windowEffects = hasEffects(source);
-        allowHalfSize(source, !this._windowEffects);
-        if (this._windowEffects) {
-            if (!this.clone) {
-                this.clone = new Clutter.Clone({source, visible: false});
-                actor.add_child(this.clone);
-            }
-            source.get_first_child()?.queue_redraw();
-            this.copyStale = true;
+        if (active) {
+            this.clone = new Clutter.Clone({source, visible: false});
+            actor.add_child(this.clone);
+            this._refreshCopy();
+        } else {
+            this.clone.destroy();
+            this.clone = null;
+            this.copyStale = false;
         }
+        this.queue_repaint();
+    }
+
+    // prime the effect at full size without changing the window's mipmap policy
+    _refreshCopy() {
+        this._source.get_first_child()?.queue_redraw();
+        this.copyStale = true;
     }
 
     // shows the preview as if in motion until it has rested for a while
     _unsettle() {
-        this._fade = 0;
+        if (!this._fadeIn) {
+            this._stale = true;
+            return;
+        }
         this._dropImage();
+        this._fade = 0;
         this._fadeIn.stop();
         this._fadeIn.start();
     }
 
     _dropImage() {
-        discard(this._image);
+        discard(this._image?.buffer);
         this._image = null;
     }
 
@@ -168,7 +215,7 @@ export class CrispEffect extends Clutter.Effect {
         if (!this._region || flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) {
             this._deep = source ? isDeep(source) : false;
             this._region = source &&
-                paintedRegion(source, this._windowEffects, monitorScale);
+                paintedRegion(source, this.clone !== null, monitorScale);
             this._stale = true;
         }
         const view = this._otherEffects
@@ -176,24 +223,18 @@ export class CrispEffect extends Clutter.Effect {
             : measure(actor, paintContext.get_framebuffer(), this._region, this._deep);
         const rested = view !== null && this._prepareImage(actor, view, monitorScale);
         // comes first, as windows may blur what is on the screen behind them
-        const average = rested && this._stale
-            ? averageNode(actor, view, this._image)
+        const painted = rested && this._stale
+            ? averageWindow(node, actor, view, this._image)
             : null;
-        if (average) {
-            node.add_child(average);
+        if (painted)
             this._stale = false;
-        }
 
-        const settled = rested && !this._stale;
-        if (!settled || this._fade < 1) {
-            // both looks share one buffer. a window that is painted into it for
-            // both in one frame has to be painted at the same size
-            const native = this._windowEffects || average !== null;
-            node.add_child((view && motionNode(actor, view, native)) ??
+        if (rested && !this._stale) {
+            node.add_child(imageNode(actor, view, this._image, this._fade, painted));
+        } else {
+            node.add_child((view && motionNode(actor, view, this.clone !== null)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
-        if (settled)
-            node.add_child(imageNode(actor, view, this._image, this._fade));
     }
 
     // whether the preview has rested and there is a buffer for its sharp image
@@ -207,31 +248,26 @@ export class CrispEffect extends Clutter.Effect {
         }
         const {region, deep, footprintX, footprintY} = view;
         if (this._fade === 0 || !isSameSize(size, view.size, 0.1) ||
-            Math.max(footprintX, footprintY) > MAX_FOOTPRINT)
+            (!this._fadeIn && inTransition(actor)))
             return false;
 
         const width = Math.max(Math.round(region.width / footprintX), 1);
         const height = Math.max(Math.round(region.height / footprintY), 1);
-        if (this._image?.width !== width || this._image.height !== height || this._image.deep !== deep) {
-            this._dropImage();
-            this._image = createBuffer(width, height, deep);
+        // rounding a narrow preview down can put a pixel beyond the shader's reach
+        if (region.width > width * MAX_FOOTPRINT || region.height > height * MAX_FOOTPRINT)
+            return false;
+        if (this._image?.width !== width || this._image.height !== height || this._image.buffer.deep !== deep) {
+            this._image = resizeImage(this._image, width, height, deep, !this._fadeIn);
             this._stale = true;
         }
         return this._image !== null;
-    }
-
-    // puts the preview back as it was found
-    restore() {
-        if (this._filter)
-            this._filter.enabled = true;
-        this.clone?.destroy();
-        this.get_actor().remove_effect(this);
     }
 }
 
 export function removeAllEffects() {
     for (const effect of [...effects])
-        effect.restore();
+        effect.get_actor().remove_effect(effect);
+    clearSpares();
     dropPipelines();
 }
 

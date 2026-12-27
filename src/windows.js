@@ -4,15 +4,10 @@ import Clutter from 'gi://Clutter';
 
 // whether a window is drawn through effects, like rounded corners, which keep a
 // full size copy of it
-export function hasEffects(source) {
-    return [source, ...source.get_children()].some(actor => actor.has_effects() &&
-        actor.get_effects().some(effect => effect.enabled));
-}
-
-// mutter makes a half size texture of windows that it draws small, which is of no
-// use when effects keep a copy of the window
-export function allowHalfSize(source, allowed) {
-    source.get_texture()?.set_create_mipmaps(allowed);
+export function hasEffects(actor) {
+    if (actor.has_effects() && actor.get_effects().some(effect => effect.enabled))
+        return true;
+    return actor.get_children().some(hasEffects);
 }
 
 // pixels per local unit at which nothing resamples a window. with fractional
