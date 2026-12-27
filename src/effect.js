@@ -7,7 +7,7 @@ import St from 'gi://St';
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
 import {clearSpares, createBuffer, discard, dropScratch} from './buffers.js';
-import {averageNode, imageNode, measure, motionNode} from './painting.js';
+import {averageWindow, imageNode, measure, motionNode} from './painting.js';
 import {dropPipelines, MAX_FOOTPRINT, releaseTextures} from './shaders.js';
 import {hasEffects, isDeep, paintedRegion} from './windows.js';
 
@@ -209,24 +209,18 @@ export class CrispEffect extends Clutter.Effect {
             : measure(actor, paintContext.get_framebuffer(), this._region, this._deep);
         const rested = view !== null && this._prepareImage(actor, view, monitorScale);
         // comes first, as windows may blur what is on the screen behind them
-        const average = rested && this._stale
-            ? averageNode(actor, view, this._image)
+        const painted = rested && this._stale
+            ? averageWindow(node, actor, view, this._image)
             : null;
-        if (average) {
-            node.add_child(average);
+        if (painted)
             this._stale = false;
-        }
 
-        const settled = rested && !this._stale;
-        if (!settled || this._fade < 1) {
-            // both looks share one buffer. a window that is painted into it for
-            // both in one frame has to be painted at the same size
-            const native = this.clone !== null || average !== null;
-            node.add_child((view && motionNode(actor, view, native)) ??
+        if (rested && !this._stale) {
+            node.add_child(imageNode(actor, view, this._image, this._fade, painted));
+        } else {
+            node.add_child((view && motionNode(actor, view, this.clone !== null)) ??
                 Clutter.ActorNode.new(actor, -1));
         }
-        if (settled)
-            node.add_child(imageNode(actor, view, this._image, this._fade));
     }
 
     // whether the preview has rested and there is a buffer for its sharp image

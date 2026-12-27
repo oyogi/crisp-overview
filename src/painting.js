@@ -10,7 +10,6 @@ import {getPipelines, setUniforms} from './shaders.js';
 // contrast added to a preview at rest. in motion it also has to make up for
 // reading between pixels, which blurs small differences, more so if the window
 // was halved. together these keep text equally strong at every size
-const REST_CONTRAST = 0.3;
 const MOTION_CONTRAST = 0.4;
 const HALVED_CONTRAST = 0.62;
 
@@ -107,6 +106,22 @@ function setOpacity(pipeline, opacity) {
     pipeline.set_color(color);
 }
 
+function motionUniforms(view, area) {
+    const {device, footprintX, footprintY, halvings} = view;
+    const {scaleX, scaleY, buffer} = area;
+    return {
+        'crisp_pixel': [
+            scaleX / device.scaleX / buffer.width,
+            scaleY / device.scaleY / buffer.height,
+        ],
+        // reading between pixels blurs more the fewer of them there are
+        'crisp_contrast': [
+            (halvings > 0 ? HALVED_CONTRAST : MOTION_CONTRAST) *
+                2 ** halvings / Math.min(footprintX, footprintY),
+        ],
+    };
+}
+
 // filters a window straight to the screen, for previews in motion. returns null
 // when it has to be drawn as usual
 export function motionNode(actor, view, native) {
@@ -125,17 +140,7 @@ export function motionNode(actor, view, native) {
     const {motion, motionMipmaps} = getPipelines();
     const pipeline = halvings > painted ? motionMipmaps : motion;
     setOpacity(pipeline, actor.get_paint_opacity() / 255);
-    setUniforms(pipeline, {
-        'crisp_pixel': [
-            footprintX * 2 ** -painted / buffer.width,
-            footprintY * 2 ** -painted / buffer.height,
-        ],
-        // reading between pixels blurs more the fewer of them there are
-        'crisp_contrast': [
-            (halvings > 0 ? HALVED_CONTRAST : MOTION_CONTRAST) *
-                2 ** halvings / footprint,
-        ],
-    });
+    setUniforms(pipeline, motionUniforms(view, area));
     const node = windowNode(actor, area, pipeline);
     node.add_texture_rectangle(
         Clutter.ActorBox.new(left / scaleX, top / scaleY,
@@ -144,9 +149,9 @@ export function motionNode(actor, view, native) {
     return node;
 }
 
-// averages a window into the image of its settled preview. returns null when the
-// window is too large for that
-export function averageNode(actor, view, {framebuffer, width, height}) {
+// the fade can read the same scratch pixels after this pass, so a changing
+// window only needs to be painted once per frame
+export function averageWindow(parent, actor, view, {framebuffer, width, height}) {
     const {region} = view;
     const area = placeWindow(view, 0);
     if (!area)
@@ -165,11 +170,44 @@ export function averageNode(actor, view, {framebuffer, width, height}) {
         (x + region.width) / buffer.width, (y + region.height) / buffer.height);
     const node = Clutter.LayerNode.new_to_framebuffer(framebuffer, average);
     node.add_child(window);
+    parent.add_child(node);
+    return area;
+}
+
+function fadeNode(actor, view, image, progress, painted, box) {
+    const area = painted ?? placeWindow(view, 0);
+    if (!area)
+        return null;
+    const {buffer, left, top, scaleX, scaleY} = area;
+    const {LINEAR, LINEAR_MIPMAP_NEAREST} = Cogl.PipelineFilter;
+    const {fade} = getPipelines();
+    fade.set_layer_filters(0, view.halvings > 0 ? LINEAR_MIPMAP_NEAREST : LINEAR, LINEAR);
+    fade.set_layer_texture(1, image.texture);
+    setOpacity(fade, actor.get_paint_opacity() / 255);
+    setUniforms(fade, {
+        ...motionUniforms(view, area),
+        'crisp_image_pixel': [1 / image.width, 1 / image.height],
+        'crisp_fade': [progress],
+    });
+
+    let node;
+    if (painted) {
+        fade.set_layer_texture(0, buffer.texture);
+        node = Clutter.PipelineNode.new(fade);
+    } else {
+        node = windowNode(actor, area, fade);
+    }
+    // cogl maps the second layer to the whole image, the first to the same
+    // rectangle in the larger scratch texture
+    node.add_texture_rectangle(box,
+        (box.x1 * scaleX - left) / buffer.width, (box.y1 * scaleY - top) / buffer.height,
+        (box.x2 * scaleX - left) / buffer.width, (box.y2 * scaleY - top) / buffer.height);
     return node;
 }
 
 // shows the image of a settled preview
-export function imageNode(actor, view, {texture, width, height}, fade) {
+export function imageNode(actor, view, image, progress, painted) {
+    const {texture, width, height} = image;
     // whole device pixels, so nothing resamples the image again
     const {device, region, nativeX, nativeY} = view;
     const originX = region.x / nativeX;
@@ -179,16 +217,18 @@ export function imageNode(actor, view, {texture, width, height}, fade) {
     const x = originX + (Math.round(deviceX) - deviceX) / device.scaleX;
     const y = originY + (Math.round(deviceY) - deviceY) / device.scaleY;
 
+    const box = Clutter.ActorBox.new(x, y, x + width / device.scaleX, y + height / device.scaleY);
+    if (progress < 1 && Math.min(view.footprintX, view.footprintY) >= 1.001) {
+        const fade = fadeNode(actor, view, image, progress, painted, box);
+        if (fade)
+            return fade;
+    }
+
     const {present} = getPipelines();
-    setOpacity(present, actor.get_paint_opacity() / 255 * fade);
+    setOpacity(present, actor.get_paint_opacity() / 255);
     present.set_layer_texture(0, texture);
-    setUniforms(present, {
-        'crisp_pixel': [1 / width, 1 / height],
-        'crisp_contrast': [REST_CONTRAST],
-    });
+    setUniforms(present, {'crisp_pixel': [1 / width, 1 / height]});
     const node = Clutter.PipelineNode.new(present);
-    node.add_texture_rectangle(
-        Clutter.ActorBox.new(x, y, x + width / device.scaleX, y + height / device.scaleY),
-        0, 0, 1, 1);
+    node.add_texture_rectangle(box, 0, 0, 1, 1);
     return node;
 }

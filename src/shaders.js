@@ -48,29 +48,35 @@ cogl_texel = sum / (crisp_footprint.x * crisp_footprint.y);
 // hdr highlights are brighter than their alpha
 const CONTRAST_DECLARATIONS = `
 uniform vec2 crisp_pixel;
-uniform float crisp_contrast;
 vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
     return texture2D(s, uv - offset) + texture2D(s, uv + offset);
 }
-vec4 crisp_add(vec4 color, vec4 center, vec4 around) {
-    vec3 sharp = color.rgb + crisp_contrast * (center.rgb - around.rgb / 4.0);
+vec4 crisp_add(vec4 color, vec4 center, vec4 around, float contrast) {
+    vec3 sharp = color.rgb + contrast * (center.rgb - around.rgb / 4.0);
     return vec4(clamp(sharp, vec3(0.0), max(color.rgb, vec3(color.a))), color.a);
 }
 `;
 
 // shows the image of a settled preview one to one
+const REST = `
+vec4 crisp_rest(sampler2D s, vec2 uv, vec2 pixel) {
+    vec4 center = texture2D(s, uv);
+    vec4 around = crisp_pair(s, uv, vec2(pixel.x, 0.0)) +
+                  crisp_pair(s, uv, vec2(0.0, pixel.y));
+    return crisp_add(center, center, around, 0.3);
+}
+`;
 const PRESENT = `
-vec2 uv = cogl_tex_coord.st;
-vec4 center = texture2D(cogl_sampler, uv);
-cogl_texel = crisp_add(center, center,
-    crisp_pair(cogl_sampler, uv, vec2(crisp_pixel.x, 0.0)) +
-    crisp_pair(cogl_sampler, uv, vec2(0.0, crisp_pixel.y)));
+cogl_texel = crisp_rest(cogl_sampler, cogl_tex_coord.st, crisp_pixel);
 `;
 
 // filter for previews in motion, where an average makes text flicker because
 // every size lines up differently with the pixels of the window. eight taps are
 // spread over a pixel so that a line weighs the same wherever it falls on the
 // grid, a little closer because reading between pixels smooths as well
+const MOTION_DECLARATIONS = `${CONTRAST_DECLARATIONS}
+uniform float crisp_contrast;
+`;
 const MOTION = `
 vec2 uv = cogl_tex_coord.st;
 vec2 unit = 0.95 * crisp_pixel / 8.0;
@@ -80,7 +86,18 @@ vec4 color = (crisp_pair(cogl_sampler, uv, unit * vec2(1.0, 5.0)) +
     crisp_pair(cogl_sampler, uv, unit * vec2(3.0, -1.0))) / 8.0;
 cogl_texel = crisp_add(color, texture2D(cogl_sampler, uv),
     crisp_pair(cogl_sampler, uv, crisp_pixel) +
-    crisp_pair(cogl_sampler, uv, crisp_pixel * vec2(1.0, -1.0)));
+    crisp_pair(cogl_sampler, uv, crisp_pixel * vec2(1.0, -1.0)), crisp_contrast);
+`;
+
+// mix premultiplied colors before compositing. drawing one over the other
+// would make translucent windows and shadows more opaque during the fade
+const FADE_DECLARATIONS = `${MOTION_DECLARATIONS}${REST}
+uniform vec2 crisp_image_pixel;
+uniform float crisp_fade;
+`;
+const FADE = `${MOTION}
+vec4 settled = crisp_rest(cogl_sampler1, cogl_tex_coord1_in.st, crisp_image_pixel);
+cogl_texel = mix(cogl_texel, settled, crisp_fade);
 `;
 
 let pipelines = null;
@@ -100,12 +117,20 @@ export function getPipelines() {
         pipeline.add_layer_snippet(0, snippet);
         return pipeline;
     };
+    const fade = create(LINEAR, FADE_DECLARATIONS, FADE);
+    fade.set_layer_null_texture(1);
+    fade.set_layer_filters(1, NEAREST, NEAREST);
+    fade.set_layer_wrap_mode(1, Cogl.PipelineWrapMode.CLAMP_TO_EDGE);
+    // the lookup on layer zero has already sampled both textures
+    fade.set_layer_combine(1, 'RGBA = REPLACE (PREVIOUS)');
+
     pipelines = {
+        fade,
         locations: {},
         average: create(LINEAR, AVERAGE_DECLARATIONS, AVERAGE),
-        present: create(NEAREST, CONTRAST_DECLARATIONS, PRESENT),
-        motion: create(LINEAR, CONTRAST_DECLARATIONS, MOTION),
-        motionMipmaps: create(LINEAR_MIPMAP_NEAREST, CONTRAST_DECLARATIONS, MOTION),
+        present: create(NEAREST, CONTRAST_DECLARATIONS + REST, PRESENT),
+        motion: create(LINEAR, MOTION_DECLARATIONS, MOTION),
+        motionMipmaps: create(LINEAR_MIPMAP_NEAREST, MOTION_DECLARATIONS, MOTION),
     };
     return pipelines;
 }
@@ -114,9 +139,10 @@ export function getPipelines() {
 export function releaseTextures() {
     if (!pipelines)
         return;
-    const {average, present, motion, motionMipmaps} = pipelines;
-    for (const pipeline of [average, present, motion, motionMipmaps])
+    const {average, present, motion, motionMipmaps, fade} = pipelines;
+    for (const pipeline of [average, present, motion, motionMipmaps, fade])
         pipeline.set_layer_null_texture(0);
+    fade.set_layer_null_texture(1);
 }
 
 export function dropPipelines() {
