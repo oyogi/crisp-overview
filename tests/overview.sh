@@ -18,6 +18,9 @@ mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$dest"
 # exercise replacement of an existing installation in the temporary profile
 touch "$dest/obsolete.js"
 make install XDG_DATA_HOME="$XDG_DATA_HOME"
+if [[ -n ${ROUNDED_ZIP:-} ]]; then
+    gnome-extensions install "$ROUNDED_ZIP"
+fi
 touch "$XDG_DATA_HOME/gnome-shell/lock-warning-shown"
 gsettings set org.gnome.shell enabled-extensions "['$uuid']"
 gsettings set org.gnome.shell disable-user-extensions false
@@ -32,6 +35,6 @@ timeout 120 dbus-run-session -- bash -ec '
         --automation-script "$PWD/tests/overview.js"
 ' 2>&1 | tee "$home/shell.log"
 grep -q 'Crisp Overview tests passed' "$home/shell.log"
-if grep -Eq 'JS ERROR|Gjs-CRITICAL|Cogl-CRITICAL|Clutter-CRITICAL' "$home/shell.log"; then
+if grep -Eq 'JS ERROR|CRITICAL' "$home/shell.log"; then
     exit 1
 fi

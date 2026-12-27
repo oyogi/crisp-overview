@@ -30,6 +30,17 @@ that enabling the extension in an open overview leaves decorations alone.
 It keeps the window alive across 20 more cycles to catch leftover signals and
 forces garbage collection to check that graphics resources can be released.
 
+To test with [Rounded Window Corners Reborn](https://extensions.gnome.org/extension/7048/rounded-window-corners-reborn/),
+download its GNOME 51 ZIP (tested with version 26) and pass its path to the test.
+
+```sh
+make test ROUNDED_ZIP=/path/to/rounded-window-corners.zip
+```
+
+The test installs that ZIP only in the temporary profile. It checks that corners
+and shadows remain, that the linear filter returns when another effect takes
+over, and that toggling Crisp in the open overview restores the right filter.
+
 ## Code
 
 | File | What it does |
