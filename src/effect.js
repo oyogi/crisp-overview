@@ -80,6 +80,8 @@ export class CrispEffect extends Clutter.Effect {
         effects.add(this);
 
         this._syncAnimations();
+        // remove_window() can unparent a preview without destroying it
+        actor.connectObject('parent-set', () => actor.remove_effect(this), this);
         // clutter clears the source of a clone before detaching its effects
         this._source = actor.get_source();
         this._source.connectObject('damaged', () => {
@@ -118,6 +120,7 @@ export class CrispEffect extends Clutter.Effect {
     }
 
     _detach() {
+        this.get_actor().disconnectObject(this);
         for (const filter of this._filters)
             this._restoreFilter(filter);
         this._source.disconnectObject(this);

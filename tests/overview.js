@@ -95,6 +95,18 @@ async function checkPreviewFilter(effect) {
     await waitFor(() => !effect._otherEffects, 'Preview filter still active');
 }
 
+// a layout can drop a clone while the window and the clone are still alive
+function checkRemoval(source, effect) {
+    const actor = effect.get_actor();
+    const layout = actor.get_parent().layout_manager;
+    layout.remove_window(source.meta_window);
+    check(!effect.get_actor() && !effect._image && !effects(source).length,
+        'Removed preview still holds graphics resources or signals');
+    actor.destroy();
+    layout.add_window(source.meta_window);
+    check(effects(source).length === 1, 'Replacement preview did not get its own effect');
+}
+
 async function checkResize(effect) {
     const preview = effect.get_actor().get_parent().get_parent();
     const [x, y] = preview.get_scale();
@@ -145,6 +157,7 @@ export async function run() {
     await checkFade(first);
     await checkWindow(source, first);
     await checkPreviewFilter(first);
+    checkRemoval(source, first);
     await close(source);
 
     settings.inhibit_animations();
@@ -160,14 +173,21 @@ export async function run() {
     check(instant._fadeIn, 'Animations did not resume');
     await checkPaintVolume(source, instant);
 
+    const container = instant.get_actor().get_parent();
     Main.extensionManager.disableExtension(UUID);
     await waitFor(() => extension.state === 2, 'Could not disable the extension');
     check(!effects(source).length && !Main.layoutManager.overviewGroup.get_effect('crisp-overview'),
         'An effect survived disable');
     System.gc();
+    const decoration = new St.Widget();
+    const clone = new Clutter.Clone({source: decoration, visible: false});
+    container.add_child(clone);
     Main.extensionManager.enableExtension(UUID);
     await waitFor(() => extension.state === 1 && effects(source).length === 1,
         'Could not attach to an open overview');
+    check(!clone.get_effect('crisp-overview'), 'A decoration was treated as a window');
+    clone.destroy();
+    decoration.destroy();
     await close(source);
 
     async function cycle() {
