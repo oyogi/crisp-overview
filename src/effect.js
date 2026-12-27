@@ -6,7 +6,7 @@ import St from 'gi://St';
 
 import {adjustAnimationTime} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
-import {clearSpares, createBuffer, discard, dropScratch} from './buffers.js';
+import {clearSpares, discard, dropScratch, resizeImage} from './buffers.js';
 import {averageWindow, imageNode, measure, motionNode} from './painting.js';
 import {dropPipelines, MAX_FOOTPRINT, releaseTextures} from './shaders.js';
 import {hasEffects, isDeep, paintedRegion} from './windows.js';
@@ -192,16 +192,18 @@ export class CrispEffect extends Clutter.Effect {
 
     // shows the preview as if in motion until it has rested for a while
     _unsettle() {
-        this._dropImage();
-        if (!this._fadeIn)
+        if (!this._fadeIn) {
+            this._stale = true;
             return;
+        }
+        this._dropImage();
         this._fade = 0;
         this._fadeIn.stop();
         this._fadeIn.start();
     }
 
     _dropImage() {
-        discard(this._image);
+        discard(this._image?.buffer);
         this._image = null;
     }
 
@@ -254,9 +256,8 @@ export class CrispEffect extends Clutter.Effect {
         // rounding a narrow preview down can put a pixel beyond the shader's reach
         if (region.width > width * MAX_FOOTPRINT || region.height > height * MAX_FOOTPRINT)
             return false;
-        if (this._image?.width !== width || this._image.height !== height || this._image.deep !== deep) {
-            this._dropImage();
-            this._image = createBuffer(width, height, deep);
+        if (this._image?.width !== width || this._image.height !== height || this._image.buffer.deep !== deep) {
+            this._image = resizeImage(this._image, width, height, deep, !this._fadeIn);
             this._stale = true;
         }
         return this._image !== null;

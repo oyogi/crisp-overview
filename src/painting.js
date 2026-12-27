@@ -151,7 +151,7 @@ export function motionNode(actor, view, native) {
 
 // the fade can read the same scratch pixels after this pass, so a changing
 // window only needs to be painted once per frame
-export function averageWindow(parent, actor, view, {framebuffer, width, height}) {
+export function averageWindow(parent, actor, view, {buffer: target, width, height}) {
     const {region} = view;
     const area = placeWindow(view, 0);
     if (!area)
@@ -168,10 +168,14 @@ export function averageWindow(parent, actor, view, {framebuffer, width, height})
     window.add_texture_rectangle(Clutter.ActorBox.new(0, 0, width, height),
         x / buffer.width, y / buffer.height,
         (x + region.width) / buffer.width, (y + region.height) / buffer.height);
-    const node = Clutter.LayerNode.new_to_framebuffer(framebuffer, average);
+    const node = Clutter.LayerNode.new_to_framebuffer(target.framebuffer, average);
     node.add_child(window);
     parent.add_child(node);
     return area;
+}
+
+function imageUniform({buffer, width, height}) {
+    return [1 / buffer.width, 1 / buffer.height, width / buffer.width, height / buffer.height];
 }
 
 function fadeNode(actor, view, image, progress, painted, box) {
@@ -182,11 +186,11 @@ function fadeNode(actor, view, image, progress, painted, box) {
     const {LINEAR, LINEAR_MIPMAP_NEAREST} = Cogl.PipelineFilter;
     const {fade} = getPipelines();
     fade.set_layer_filters(0, view.halvings > 0 ? LINEAR_MIPMAP_NEAREST : LINEAR, LINEAR);
-    fade.set_layer_texture(1, image.texture);
+    fade.set_layer_texture(1, image.buffer.texture);
     setOpacity(fade, actor.get_paint_opacity() / 255);
     setUniforms(fade, {
         ...motionUniforms(view, area),
-        'crisp_image_pixel': [1 / image.width, 1 / image.height],
+        'crisp_image': imageUniform(image),
         'crisp_fade': [progress],
     });
 
@@ -207,7 +211,7 @@ function fadeNode(actor, view, image, progress, painted, box) {
 
 // shows the image of a settled preview
 export function imageNode(actor, view, image, progress, painted) {
-    const {texture, width, height} = image;
+    const {buffer, width, height} = image;
     // whole device pixels, so nothing resamples the image again
     const {device, region, nativeX, nativeY} = view;
     const originX = region.x / nativeX;
@@ -226,8 +230,8 @@ export function imageNode(actor, view, image, progress, painted) {
 
     const {present} = getPipelines();
     setOpacity(present, actor.get_paint_opacity() / 255);
-    present.set_layer_texture(0, texture);
-    setUniforms(present, {'crisp_pixel': [1 / width, 1 / height]});
+    present.set_layer_texture(0, buffer.texture);
+    setUniforms(present, {'crisp_image': imageUniform(image)});
     const node = Clutter.PipelineNode.new(present);
     node.add_texture_rectangle(box, 0, 0, 1, 1);
     return node;

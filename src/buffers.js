@@ -34,7 +34,7 @@ export function clearSpares() {
 }
 
 // a deep buffer also holds the colors of hdr windows, for twice the memory
-export function createBuffer(width, height, deep) {
+function createBuffer(width, height, deep) {
     if (width > MAX_SIZE || height > MAX_SIZE)
         return null;
     const {RGBA_8888_PRE, RGBA_FP_16161616_PRE} = Cogl.PixelFormat;
@@ -49,6 +49,26 @@ export function createBuffer(width, height, deep) {
     }
     framebuffer.orthographic(0, 0, width, height, -1, 1);
     return {texture, framebuffer, width, height, deep};
+}
+
+// when there is no fade, even a one-pixel resize needs a fresh average.
+// keep the visible rectangle exact and let nearby sizes share the allocation
+export function resizeImage(image, width, height, deep, immediate) {
+    const capacity = size => immediate ? Math.ceil(size / STEP) * STEP : size;
+    const w = capacity(width);
+    const h = capacity(height);
+    let buffer = image?.buffer;
+    if (buffer?.width !== w || buffer.height !== h || buffer.deep !== deep) {
+        discard(buffer);
+        buffer = createBuffer(w, h, deep);
+    }
+    if (!buffer)
+        return null;
+    if (immediate) {
+        buffer.framebuffer.set_viewport(0, 0, width, height);
+        buffer.framebuffer.orthographic(0, 0, width, height, -1, 1);
+    }
+    return {buffer, width, height};
 }
 
 // each buffer holds megabytes of gpu memory that the garbage collector does not

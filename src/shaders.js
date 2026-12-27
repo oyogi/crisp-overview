@@ -47,7 +47,6 @@ cogl_texel = sum / (crisp_footprint.x * crisp_footprint.y);
 // agree on the result, otherwise text would change tone once a preview stops. only
 // hdr highlights are brighter than their alpha
 const CONTRAST_DECLARATIONS = `
-uniform vec2 crisp_pixel;
 vec4 crisp_pair(sampler2D s, vec2 uv, vec2 offset) {
     return texture2D(s, uv - offset) + texture2D(s, uv + offset);
 }
@@ -59,15 +58,21 @@ vec4 crisp_add(vec4 color, vec4 center, vec4 around, float contrast) {
 
 // shows the image of a settled preview one to one
 const REST = `
-vec4 crisp_rest(sampler2D s, vec2 uv, vec2 pixel) {
+uniform vec4 crisp_image;
+vec4 crisp_rest(sampler2D s, vec2 coord) {
+    vec2 uv = coord * crisp_image.zw;
+    vec2 dx = vec2(crisp_image.x, 0.0);
+    vec2 dy = vec2(0.0, crisp_image.y);
+    vec2 edge = crisp_image.zw - 0.5 * crisp_image.xy;
     vec4 center = texture2D(s, uv);
-    vec4 around = crisp_pair(s, uv, vec2(pixel.x, 0.0)) +
-                  crisp_pair(s, uv, vec2(0.0, pixel.y));
+    vec4 horizontal = texture2D(s, uv - dx) + texture2D(s, min(uv + dx, edge));
+    vec4 vertical = texture2D(s, uv - dy) + texture2D(s, min(uv + dy, edge));
+    vec4 around = horizontal + vertical;
     return crisp_add(center, center, around, 0.3);
 }
 `;
 const PRESENT = `
-cogl_texel = crisp_rest(cogl_sampler, cogl_tex_coord.st, crisp_pixel);
+cogl_texel = crisp_rest(cogl_sampler, cogl_tex_coord.st);
 `;
 
 // filter for previews in motion, where an average makes text flicker because
@@ -75,6 +80,7 @@ cogl_texel = crisp_rest(cogl_sampler, cogl_tex_coord.st, crisp_pixel);
 // spread over a pixel so that a line weighs the same wherever it falls on the
 // grid, a little closer because reading between pixels smooths as well
 const MOTION_DECLARATIONS = `${CONTRAST_DECLARATIONS}
+uniform vec2 crisp_pixel;
 uniform float crisp_contrast;
 `;
 const MOTION = `
@@ -92,11 +98,10 @@ cogl_texel = crisp_add(color, texture2D(cogl_sampler, uv),
 // mix premultiplied colors before compositing. drawing one over the other
 // would make translucent windows and shadows more opaque during the fade
 const FADE_DECLARATIONS = `${MOTION_DECLARATIONS}${REST}
-uniform vec2 crisp_image_pixel;
 uniform float crisp_fade;
 `;
 const FADE = `${MOTION}
-vec4 settled = crisp_rest(cogl_sampler1, cogl_tex_coord1_in.st, crisp_image_pixel);
+vec4 settled = crisp_rest(cogl_sampler1, cogl_tex_coord1_in.st);
 cogl_texel = mix(cogl_texel, settled, crisp_fade);
 `;
 

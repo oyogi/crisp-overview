@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Clutter from 'gi://Clutter';
+import GObject from 'gi://GObject';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import System from 'system';
@@ -82,6 +83,34 @@ async function checkWindow(source, effect) {
     await waitFor(() => !effect.clone, 'Removed effect still has a copy');
 }
 
+async function checkPreviewFilter(effect) {
+    const Filter = GObject.registerClass({GTypeName: 'Test_nonlinear_filter_effect'},
+        class extends Clutter.DesaturateEffect {});
+    const actor = effect.get_actor();
+    const filter = new Filter({factor: 0.5});
+    actor.add_effect(filter);
+    await waitFor(() => effect._otherEffects || !filter.enabled, 'Preview effect went unnoticed');
+    check(filter.enabled, 'An unrelated preview filter was disabled');
+    actor.remove_effect(filter);
+    await waitFor(() => !effect._otherEffects, 'Preview filter still active');
+}
+
+async function checkResize(effect) {
+    const preview = effect.get_actor().get_parent().get_parent();
+    const [x, y] = preview.get_scale();
+    const textures = new Set();
+    for (let i = 1; i <= 5; i++) {
+        const width = effect._image.width;
+        preview.set_scale(x - i * 0.005, y);
+        // eslint-disable-next-line no-await-in-loop
+        await waitFor(() => effect._image && effect._image.width !== width && !effect._stale,
+            'Preview did not resize');
+        textures.add(effect._image.buffer.texture);
+    }
+    check(textures.size <= 2, 'Small resizes keep allocating textures');
+    preview.set_scale(x, y);
+}
+
 export async function run() {
     const settings = St.Settings.get();
     settings.slow_down_factor = 0.1;
@@ -97,6 +126,7 @@ export async function run() {
     const first = await open(source);
     await checkFade(first);
     await checkWindow(source, first);
+    await checkPreviewFilter(first);
     await close(source);
 
     settings.inhibit_animations();
@@ -107,6 +137,7 @@ export async function run() {
         footprintX: 15.6, footprintY: 15.6, size: instant._size, deep: false,
     };
     check(!instant._prepareImage(instant.get_actor(), view, 1), 'Average exceeded shader bounds');
+    await checkResize(instant);
     settings.uninhibit_animations();
     check(instant._fadeIn, 'Animations did not resume');
 
